@@ -101,7 +101,7 @@ _pacmkr() {
         '--sign[Sign the built package]'
         '--nosign[Do not sign the built package]'
         '--key[GPG key to sign with]:key:'
-        '(-r --rmdeps)'{-r,--rmdeps}'[Remove build-only deps afterward]'
+        '--rmdeps[Remove build-only deps afterward]'
         '--printsrcinfo[Print the generated .SRCINFO]'
         '--holdver[Do not update VCS sources]'
         '--mflags[Build-tool parallelism flags]:flags:'

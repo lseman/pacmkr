@@ -80,6 +80,29 @@ std::vector<std::string> prepare_aur_packages(const std::vector<std::string>& na
     return directories;
 }
 
+bool is_ignored(const std::string& name, const cli::Cli& cli) {
+    return alpm::upgrade_ignored(name, cli.ignore, cli.ignoregroup);
+}
+
+/// Drop held-back packages from a list of pending upgrades, saying so.
+template <class Update>
+void skip_ignored(std::vector<Update>& updates, std::string Update::*available, const cli::Cli& cli) {
+    std::erase_if(updates, [&](const Update& update) {
+        if (!is_ignored(update.name, cli)) return false;
+        terminal::warning(update.name + ": ignoring package upgrade (" +
+                          update.installed_version + " => " + update.*available + ")");
+        return true;
+    });
+}
+
+/// An upgrade must not rebuild a held-back package as another one's dependency.
+void require_no_ignored_builds(const deps::DepGraph& graph, const cli::Cli& cli) {
+    for (const auto& name : graph.build_order)
+        if (is_ignored(name, cli))
+            throw dependency_error("'" + name + "' is ignored, but this upgrade needs to rebuild it; "
+                                   "stop ignoring it or also ignore the packages that require it");
+}
+
 /// With --devel, add installed git packages whose upstream moved since they
 /// were built (checked via `git ls-remote`, no clone needed).
 void append_devel_updates(std::vector<deps::OutOfDatePkg>& ootd, const cli::Cli& cli) {
@@ -369,6 +392,7 @@ bool is_query_read(const std::vector<std::string>& args) {
     if (std::find(args.begin(), args.end(), "-Q") != args.end() ||
         std::find(args.begin(), args.end(), "--query") != args.end()) return true;
     if (operations::is_foreign_package_query(args)) return true;
+    if (std::find(args.begin(), args.end(), "--orphans") != args.end()) return true;
     for (auto& arg : args) {
         if (arg == "--query" || arg == "-Q") continue;
         if (arg.size() >= 2 && arg[0] == '-' && arg[1] != '-') {
@@ -618,7 +642,7 @@ int run_query_read(const std::vector<std::string>& args,
          do_dependents = false, do_tree = false, do_check = false,
          do_file = false, do_changelog = false,
          do_quiet = operations::is_quiet_query(args);
-    int info_level = 0;
+    int info_level = 0, unrequired_level = 0;
 
     for (auto& arg : args) {
         if (arg == "--list-foreign") do_mirrors = true;
@@ -636,7 +660,7 @@ int run_query_read(const std::vector<std::string>& args,
                     if (f == 'u') do_upgrades = true;
                     if (f == 's') do_search = true;
                     if (f == 'd') do_dependents = true;
-                    if (f == 't') do_tree = true;
+                    if (f == 't') { do_tree = true; ++unrequired_level; }
                     if (f == 'k') do_check = true;
                     if (f == 'p') do_file = true;
                     if (f == 'c') do_changelog = true;
@@ -687,9 +711,6 @@ int run_query_read(const std::vector<std::string>& args,
         }
         return status;
     }
-
-    // -Qdt: orphans (top-level deps that are no longer needed)
-    const bool has_dt = do_dependents && do_tree;
 
     try {
         const bool has_filter = do_info || do_list_files || do_mirrors || do_orphans || do_owned || do_explicit ||
@@ -814,30 +835,15 @@ int run_query_read(const std::vector<std::string>& args,
             if (missing) return 1;
         }
 
-        if (has_dt || do_tree || do_dependents) {
-            // -Qdt: list orphans (deps no longer needed)
-            // -Qt: list top-level explicitly installed packages
-            auto pkgs = alpm::get_local_packages();
-
-            if (has_dt) {
-                for (const auto& pkg : alpm::get_orphan_packages())
-                    std::cout << pkg.name << "\n";
-            } else if (do_tree) {
-                // -Qt: installed packages not required by another package.
-                for (auto& p : pkgs) {
-                    if (!p.required_by.empty()) continue;
-                    if (do_dependents && p.reason != alpm::Package::Reason::Dependency) continue;
-                    if (do_explicit && p.reason != alpm::Package::Reason::Explicit) continue;
-                    if (do_quiet) {
-                        std::cout << p.name << "\n";
-                    } else {
-                        std::cout << p.name << " " << p.version << "\n";
-                    }
-                }
-            } else if (do_dependents) {
-                for (const auto& p : pkgs)
-                    if (p.reason == alpm::Package::Reason::Dependency)
-                        std::cout << p.name << (do_quiet ? "" : " " + p.version) << "\n";
+        if (do_tree || do_dependents) {
+            // -Qt: packages neither required nor optionally required by another
+            // (-Qtt ignores optional dependencies). -d/-e filter by reason.
+            for (const auto& p : alpm::get_local_packages()) {
+                if (do_tree && (!p.required_by.empty() ||
+                    (unrequired_level < 2 && !p.optional_for.empty()))) continue;
+                if (do_dependents && p.reason != alpm::Package::Reason::Dependency) continue;
+                if (do_tree && do_explicit && p.reason != alpm::Package::Reason::Explicit) continue;
+                std::cout << p.name << (do_quiet ? "" : " " + p.version) << "\n";
             }
         }
 
@@ -861,8 +867,21 @@ int build_aur_stages(const deps::DepGraph& graph, const std::vector<std::string>
         groups[name] = std::filesystem::canonical(directories.at(i)).string();
         edges[name] = graph.nodes.at(name).aur_deps;
     }
-    return build::run_build_plan(edges, groups, cli, config::Config::load(),
-                                 static_cast<int>(cli.build_jobs), build_only_targets);
+    std::set<std::string> installed_before, requested;
+    if (cli.rmdeps) {
+        installed_before = alpm::installed_package_names();
+        // Every output of a requested recipe stays, including split siblings.
+        for (const auto& [root, name] : graph.targets) {
+            requested.insert(name);
+            const auto recipe = pkgbuild::Pkgbuild::parse(std::filesystem::path(groups.at(name)) / "PKGBUILD");
+            requested.insert(recipe.pkgname.begin(), recipe.pkgname.end());
+            requested.insert(recipe.pkgbase() + "-debug");
+        }
+    }
+    const auto status = build::run_build_plan(edges, groups, cli, config::Config::load(),
+                                              static_cast<int>(cli.build_jobs), build_only_targets);
+    if (status != 0 || !cli.rmdeps) return status;
+    return alpm::remove_new_dependencies(installed_before, requested, cli.noconfirm);
 }
 
 int run_upgrade(const cli::Cli& cli) {
@@ -919,6 +938,7 @@ int run_upgrade(const cli::Cli& cli) {
     }
 
     append_devel_updates(ootd, cli);
+    skip_ignored(ootd, &deps::OutOfDatePkg::aur_version, cli);
 
     if (ootd.empty()) {
         terminal::success("AUR packages are already current");
@@ -942,6 +962,7 @@ int run_upgrade(const cli::Cli& cli) {
     try {
         auto graph = deps::resolve(names, true, !cli.nocheck, false, provider_policy(cli));
         graph.print_plan(names);
+        require_no_ignored_builds(graph, cli);
 
         if (graph.aur_count() == 0) {
             const int rc = upgrade_repositories();
@@ -986,16 +1007,6 @@ int run_upgrade(const cli::Cli& cli) {
         if (!cli.keep_src && cli.clean_after) {
             for (const auto& directory : pkg_dirs) std::filesystem::remove_all(directory);
         }
-
-        if (cli.rmdeps) {
-            std::cout << "==> Cleaning up built AUR dependencies...\n";
-            for (auto& entry : std::filesystem::directory_iterator(aur_dir)) {
-                if (entry.is_directory()) {
-                    std::cout << "==> Removing " << entry.path().string() << "\n";
-                    std::filesystem::remove_all(entry.path());
-                }
-            }
-        }
     } catch (const std::exception& e) {
         std::cerr << "error: AUR build failed: " << e.what() << "\n";
         return failure_status(e);
@@ -1012,6 +1023,7 @@ int run_upgrade_dry_run(const cli::Cli& cli) {
 
     // Repository upgrades
     auto repo_upgrades = alpm::get_upgrades();
+    skip_ignored(repo_upgrades, &alpm::OutOfDatePkg::repo_version, cli);
     if (!repo_upgrades.empty()) {
         terminal::section("Repository upgrades (" + std::to_string(repo_upgrades.size()) + ")");
         for (auto& u : repo_upgrades) {
@@ -1040,6 +1052,7 @@ int run_upgrade_dry_run(const cli::Cli& cli) {
     }
 
     append_devel_updates(ootd, cli);
+    skip_ignored(ootd, &deps::OutOfDatePkg::aur_version, cli);
 
     if (!ootd.empty()) {
         terminal::section("AUR updates (" + std::to_string(ootd.size()) + ")");
@@ -1055,6 +1068,7 @@ int run_upgrade_dry_run(const cli::Cli& cli) {
         
         try {
             auto graph = deps::resolve(names, true, !cli.nocheck, false, provider_policy(cli));
+            require_no_ignored_builds(graph, cli);
             if (!graph.conflicts.empty()) {
                 terminal::warning("Dependency conflicts detected:");
                 for (auto& c : graph.conflicts) {
@@ -1107,11 +1121,19 @@ int run_local_build(const cli::Cli& cli, const config::Config& config) {
     }
 
     auto pkgbuild = pkgbuild::Pkgbuild::parse(pkgbuild_path);
+    const auto installed_before = build_cli.rmdeps ? alpm::installed_package_names()
+                                                   : std::set<std::string>{};
+    const auto finish = [&](int status) {
+        if (status != 0 || !build_cli.rmdeps) return status;
+        std::set<std::string> requested(pkgbuild.pkgname.begin(), pkgbuild.pkgname.end());
+        requested.insert(pkgbuild.pkgbase() + "-debug");
+        return alpm::remove_new_dependencies(installed_before, requested, build_cli.noconfirm);
+    };
     if (!build_cli.checkpoint.empty() || !build_cli.chroot.empty()) {
         build_cli.packagefile = std::filesystem::absolute(pkgbuild_path);
         const auto name = pkgbuild.pkgbase();
-        return build::run_build_plan({{name, {}}}, {{name, directory.string()}}, build_cli, config, 1,
-            build_cli.install ? std::vector<std::string>{} : std::vector<std::string>{name});
+        return finish(build::run_build_plan({{name, {}}}, {{name, directory.string()}}, build_cli, config, 1,
+            build_cli.install ? std::vector<std::string>{} : std::vector<std::string>{name}));
     }
     // Keep native transactions in the parent while the build and its entire
     // compiler/source-download process tree belong to a cancellable worker.
@@ -1131,10 +1153,10 @@ int run_local_build(const cli::Cli& cli, const config::Config& config) {
         return orchestrator.run();
     });
     if (result != 0 || !build_cli.install || build_cli.nobuild || build_cli.noarchive || build_cli.verifysource)
-        return result;
+        return finish(result);
     const auto archives = build::package_archives(pkgbuild.source_path, build_cli, config);
     if (archives.empty()) throw package_error("makepkg produced no package archives");
-    return build::install_archives(archives, build_cli);
+    return finish(build::install_archives(archives, build_cli));
 }
 
 int run_aur_build(cli::Cli cli) {
@@ -1177,14 +1199,6 @@ int run_aur_build(cli::Cli cli) {
 
     const auto pkgbuild_path = prepare_aur_package(pkgname, aur_dir, cli);
     const auto pkgdir = pkgbuild_path.parent_path();
-
-    if (cli.rmdeps) {
-        auto deps_dir = aur_dir / "aur-deps";
-        if (std::filesystem::exists(deps_dir)) {
-            std::cout << "==> Cleaning up built AUR dependencies...\n";
-            std::filesystem::remove_all(deps_dir);
-        }
-    }
 
     cli.dir = pkgdir;
     return run_local_build(cli, config::Config::load());

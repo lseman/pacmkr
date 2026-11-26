@@ -1,5 +1,6 @@
 #pragma once
 
+#include <set>
 #include <string>
 #include <vector>
 #include <optional>
@@ -176,7 +177,8 @@ PendingUpgradeCheck check_pending_repo_upgrades(bool refresh);
 /// Check if a package is an orphan (installed as dependency but no longer needed).
 bool is_orphan(const std::string& name);
 
-/// Get all orphan packages: dependencies no longer required by any explicit package.
+/// Get all orphan packages: installed as dependencies and neither required nor
+/// optionally required by any installed package (pacman -Qdt).
 std::vector<Package> get_orphan_packages();
 
 /// Get top-level explicitly installed packages.
@@ -188,6 +190,21 @@ std::vector<Package> get_explicit_packages();
 /// Get installed packages absent from every configured sync database.
 /// This includes AUR packages and packages installed from local PKGBUILDs.
 std::vector<Package> get_foreign_packages();
+
+/// True when an installed package must be held back: it matches IgnorePkg or
+/// IgnoreGroup from pacman.conf, or the given --ignore/--ignoregroup patterns.
+bool upgrade_ignored(const std::string& name, const std::vector<std::string>& ignore,
+                     const std::vector<std::string>& ignore_groups);
+
+/// Names of all installed packages.
+std::set<std::string> installed_package_names();
+
+/// Remove packages installed since the `before` snapshot that nothing else
+/// needs (--rmdeps). Packages in `keep`, HoldPkg entries, anything that was
+/// already installed, and anything still required or optionally required by a
+/// remaining package stay. Elevates for the system root like other transactions.
+int remove_new_dependencies(const std::set<std::string>& before,
+                            const std::set<std::string>& keep, bool no_confirm = false);
 
 /// Set a callback for libalpm log messages.
 void set_log_callback(std::function<void(int, const char*)> cb);

@@ -105,6 +105,14 @@ int main() {
         {"actual-two", {{"Name", "actual-two"}, {"PackageBase", "split-recipe"}, {"Version", "2-1"}, {"Provides", {"virtual=2"}}, {"Depends", {"actual-one"}}}},
         {"alternative", {{"Name", "alternative"}, {"PackageBase", "unused-base"}, {"Version", "3-1"}, {"Provides", {"virtual=3"}}}}
     };
+    // An upgrade whose new version needs an AUR-only build dependency.
+    create("helper", "pkgname=helper\npkgver=1\npkgrel=1\narch=('any')\n"
+        "package() { mkdir -p \"$pkgdir/usr/share/helper\"; echo helper > \"$pkgdir/usr/share/helper/file\"; }\n");
+    create("tool-user", "pkgname=tool-user\npkgver=1\npkgrel=1\narch=('any')\nmakedepends=('helper>=1')\n"
+        "package() { mkdir -p \"$pkgdir/usr/share/tool-user\"; echo user > \"$pkgdir/usr/share/tool-user/file\"; }\n");
+    catalog["helper"] = {{"Name", "helper"}, {"PackageBase", "helper"}, {"Version", "1-1"}};
+    catalog["tool-user"] = {{"Name", "tool-user"}, {"PackageBase", "tool-user"}, {"Version", "1-1"},
+                            {"MakeDepends", {"helper>=1"}}};
     const auto upstream = base / "upstream";
     httplib::Server server;
     const auto port = server.bind_to_any_port("127.0.0.1");
@@ -260,6 +268,44 @@ int main() {
     if (sync_status != 0) std::cerr << read(diagnostic);
     assert(sync_status == 0);
     assert(cli({"-Q", "actual-one"}) == 0);
+    if (!clean) {
+        const auto install_old = [&](const std::string& name) {
+            const auto content = base / ("old-" + name);
+            fs::create_directory(content);
+            std::ofstream(content / ".PKGINFO") << "pkgname = " << name << "\npkgbase = " << name
+                << "\npkgver = 0.5-1\npkgdesc = old release\nbuilddate = 1\nsize = 0\narch = any\n";
+            const auto archive = base / ("old-" + name + ".pkg.tar");
+            assert(run({"bsdtar", "-cf", archive.string(), "-C", content.string(), ".PKGINFO"}, {}, diagnostic) == 0);
+            assert(cli({"-U", "--noconfirm", archive.string()}) == 0);
+        };
+        install_old("tool-user");
+        install_old("helper");
+        for (const auto& entry : fs::directory_iterator(base / "packages")) fs::remove(entry.path());
+        const auto checkouts = base / "upgrade-checkouts";
+        fs::create_directories(checkouts / "unrelated");
+        std::ofstream(checkouts / "unrelated/notes") << "not pacmkr's to delete\n";
+        std::vector<std::string> upgrade{"-Su", "--aur-dir", checkouts.string(), "--noreview", "--noconfirm",
+            "--nodeps", "--rmdeps", "--lto=no", "--mold=no", "--polly=no", "--graphite=no"};
+        // A held-back package must not be rebuilt as another update's dependency.
+        auto held = upgrade;
+        held.insert(held.end(), {"--ignore", "helper"});
+        assert(cli(held) != 0);
+        assert(read(diagnostic).find("'helper' is ignored, but this upgrade needs to rebuild it") != std::string::npos);
+        assert(!fs::exists(checkouts / "tool-user"));
+        assert(cli({"-R", "--noconfirm", "helper"}) == 0);
+        const auto upgraded = cli(upgrade);
+        if (upgraded != 0) std::cerr << read(diagnostic);
+        assert(upgraded == 0);
+        assert(cli({"-Q", "tool-user"}) == 0);
+        assert(read(diagnostic).find("tool-user 1-1") != std::string::npos);
+        // --rmdeps removes the new build dependency, never anything on disk
+        // beyond what the build itself manages.
+        assert(cli({"-Q", "helper"}) != 0);
+        assert(cli({"-Q", "actual-one"}) == 0);
+        assert(read(checkouts / "unrelated/notes") == "not pacmkr's to delete\n");
+        assert(fs::is_regular_file(checkouts / "tool-user/PKGBUILD"));
+        assert(fs::is_regular_file(checkouts / "helper/PKGBUILD"));
+    }
     server.stop();
     serving.join();
     fs::remove_all(base);

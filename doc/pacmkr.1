@@ -245,8 +245,15 @@ Relevant makepkg\-style options include
 .BR \-\-verifysource ", "
 .BR \-\-skipchecksums ", "
 .BR \-\-sign ", "
-.BR \-r / \-\-rmdeps ", and "
+.BR \-\-rmdeps ", and "
 .BR \-\-printsrcinfo .
+.TP
+.B \-\-rmdeps
+After a successful build and any installation, remove packages that this run
+installed and that nothing else requires or optionally requires. Requested
+packages, previously installed packages and HoldPkg entries are kept. Cannot be
+combined with
+.BR \-\-checkpoint .
 .TP
 .B \-\-reuse
 Opt in to archive reuse for non-VCS recipes with strongly checksummed remote
@@ -277,7 +284,14 @@ Do not reinstall targets that are already up to date.
 .BI \-\-ignore " PACKAGE"
 .TQ
 .BI \-\-ignoregroup " GROUP"
-Skip the named package or group during an upgrade. May be repeated.
+Skip the named package or group during an upgrade, including AUR and development
+package updates. May be repeated or comma-separated, and accepts shell patterns.
+.B IgnorePkg
+and
+.B IgnoreGroup
+from pacman.conf apply as well. An upgrade stops before changing the system if it
+would need to rebuild an ignored package. All members of a split package base are
+built and installed together, so ignore every member to hold one back.
 .TP
 .BI \-\-overwrite " GLOB"
 Overwrite files that would otherwise conflict. May be repeated.

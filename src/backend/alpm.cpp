@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fnmatch.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1433,7 +1434,8 @@ std::vector<Package> get_orphan_packages() {
         auto pkgs = get_local_packages();
         std::vector<Package> orphans;
         for (auto& pkg : pkgs) {
-            if (pkg.reason == Package::Reason::Dependency && pkg.required_by.empty())
+            if (pkg.reason == Package::Reason::Dependency && pkg.required_by.empty() &&
+                pkg.optional_for.empty())
                 orphans.push_back(pkg);
         }
         return orphans;
@@ -1514,6 +1516,79 @@ int install_sync_packages(const std::vector<std::string>& makedeps,
         return result;
     }
     return install(to_install, /*needed=*/false, no_confirm);
+}
+
+bool upgrade_ignored(const std::string& name, const std::vector<std::string>& ignore,
+                     const std::vector<std::string>& ignore_groups) {
+    if (!g_handle) throw alpm_error("libalpm not initialized");
+    auto* package = alpm_db_get_pkg(alpm_get_localdb(g_handle), name.c_str());
+    if (!package) return false;
+    // pacman.conf IgnorePkg and IgnoreGroup are registered on the handle.
+    if (alpm_pkg_should_ignore(g_handle, package)) return true;
+    const auto matches = [](const std::vector<std::string>& patterns, const char* value) {
+        return std::any_of(patterns.begin(), patterns.end(), [value](const auto& pattern) {
+            return fnmatch(pattern.c_str(), value, 0) == 0;
+        });
+    };
+    if (matches(ignore, name.c_str())) return true;
+    for (auto* group = alpm_pkg_get_groups(package); group; group = group->next)
+        if (matches(ignore_groups, static_cast<const char*>(group->data))) return true;
+    return false;
+}
+
+std::set<std::string> installed_package_names() {
+    if (!g_handle) throw alpm_error("libalpm not initialized");
+    std::set<std::string> names;
+    for (auto* item = alpm_db_get_pkgcache(alpm_get_localdb(g_handle)); item; item = item->next)
+        names.insert(alpm_pkg_get_name(static_cast<alpm_pkg_t*>(item->data)));
+    return names;
+}
+
+int remove_new_dependencies(const std::set<std::string>& before,
+                            const std::set<std::string>& keep, bool no_confirm) {
+    // Earlier transactions may have run in a privileged child.
+    reload();
+    std::set<std::string> candidates;
+    for (const auto& name : installed_package_names()) {
+        if (before.contains(name) || keep.contains(name) ||
+            std::find(g_hold_packages.begin(), g_hold_packages.end(), name) != g_hold_packages.end())
+            continue;
+        candidates.insert(name);
+    }
+    // Keeping one candidate can in turn make its own dependencies necessary.
+    auto* local = alpm_get_localdb(g_handle);
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (auto candidate = candidates.begin(); candidate != candidates.end();) {
+            auto* package = alpm_db_get_pkg(local, candidate->c_str());
+            const auto needed_elsewhere = [&](alpm_list_t* owned) {
+                const auto dependents = owned_list_to_strings(owned);
+                return std::any_of(dependents.begin(), dependents.end(),
+                    [&](const auto& dependent) { return !candidates.contains(dependent); });
+            };
+            if (needed_elsewhere(alpm_pkg_compute_requiredby(package)) ||
+                needed_elsewhere(alpm_pkg_compute_optionalfor(package))) {
+                candidate = candidates.erase(candidate);
+                changed = true;
+            } else ++candidate;
+        }
+    }
+    if (candidates.empty()) return 0;
+
+    const std::vector<std::string> names(candidates.begin(), candidates.end());
+    terminal::info("Removing " + std::to_string(names.size()) +
+                   " dependency package(s) installed for this build");
+    for (const auto& name : names) std::cout << "  - " << name << "\n";
+    if (geteuid() != 0 && uses_system_root()) {
+        std::vector<std::string> arguments{"-R", "--config",
+                                           std::filesystem::absolute(g_config_path).string()};
+        if (no_confirm) arguments.push_back("--noconfirm");
+        arguments.insert(arguments.end(), names.begin(), names.end());
+        const int result = process::privileged_self(std::move(arguments));
+        if (result == 0) reload();
+        return result;
+    }
+    return remove(names, false, false, false, no_confirm);
 }
 
 } // namespace pacmkr::alpm

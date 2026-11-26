@@ -527,8 +527,13 @@ Cli parse(int argc, char* argv[]) {
                     else if (lf == "mold")   cli.mold = parse_opt_mode(value);
                     else if (lf == "cc")     cli.cc = parse_compiler(value);
                     else if (lf == "config") cli.config = value;
-                    else if (lf == "ignore") cli.ignore.push_back(value);
-                    else if (lf == "ignoregroup") cli.ignoregroup.push_back(value);
+                    else if (lf == "ignore" || lf == "ignoregroup") {
+                        // Like pacman, accept repeated flags and comma-separated lists.
+                        auto& target = lf == "ignore" ? cli.ignore : cli.ignoregroup;
+                        std::istringstream list(value);
+                        for (std::string entry; std::getline(list, entry, ',');)
+                            if (!entry.empty()) target.push_back(entry);
+                    }
                     else if (lf == "overwrite") cli.overwrite.push_back(value);
                     else if (lf == "search") cli.search = value;
                     else if (lf == "provider") {
@@ -618,6 +623,8 @@ Cli parse(int argc, char* argv[]) {
     if (!cli.chroot.empty() && (cli.nobuild || cli.noarchive || cli.verifysource || cli.noextract || cli.noprepare || cli.repackage))
         throw opt_error("--chroot requires complete builds with extraction and preparation");
     if (!cli.checkpoint.empty()) {
+        // A resumed plan cannot tell which dependencies the first run installed.
+        if (cli.rmdeps) throw opt_error("--rmdeps cannot be combined with --checkpoint");
         if (!cli.build_local && !cli.aur && cli.operation != Cli::Op::Sync)
             throw opt_error("--checkpoint requires a local or AUR build workflow");
         if (cli.dry_run || cli.sync_search || cli.sync_info || cli.sync_list || cli.sync_groups || cli.sync_download || cli.sync_clean)
@@ -667,7 +674,7 @@ void print_help() {
         "      --verifysource        Download and verify sources\n"
         "      --skipchecksums       Skip checksum verification\n"
         "      --sign                Sign package with GPG\n"
-        "  -r, --rmdeps              Remove installed dependencies after build\n"
+        "      --rmdeps              Remove installed dependencies after build\n"
         "      --printsrcinfo        Print generated SRCINFO\n"
         "      --holdver             Do not update VCS sources\n"
         "\n"

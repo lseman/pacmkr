@@ -256,6 +256,11 @@ if(PACMKR_BUILD_TESTS)
         src/core/pacman_config.cpp
         src/core/package.cpp
     )
+    add_executable(test_package_policy
+        tests/test_package_policy.cpp
+        src/core/package.cpp
+        src/app/terminal.cpp
+    )
     add_executable(test_local_repo
         tests/test_local_repo.cpp
         src/backend/local_repo.cpp
@@ -280,11 +285,15 @@ if(PACMKR_BUILD_TESTS)
     target_include_directories(test_source PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_include_directories(test_cli_integration PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(test_cli_integration PRIVATE third_party)
+    target_include_directories(test_package_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_package_policy PRIVATE third_party)
+    target_compile_definitions(test_package_policy PRIVATE PACMKR_TEST_EXECUTABLE="$<TARGET_FILE:pacmkr>")
+    add_dependencies(test_package_policy pacmkr)
     target_include_directories(test_local_repo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_include_directories(test_aur_review PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(test_cli_integration PRIVATE PACMKR_TEST_EXECUTABLE="$<TARGET_FILE:pacmkr>")
     add_dependencies(test_cli_integration pacmkr)
-    foreach(test_target test_deps test_pkgbuild test_cli test_optimize test_alpm_integration test_source test_cli_integration test_local_repo test_aur_review)
+    foreach(test_target test_deps test_pkgbuild test_cli test_optimize test_alpm_integration test_source test_cli_integration test_local_repo test_aur_review test_package_policy)
         target_compile_options(${test_target} PRIVATE -UNDEBUG)
         target_link_libraries(${test_target} PRIVATE pacmkr_project_options)
     endforeach()
@@ -304,6 +313,8 @@ if(PACMKR_BUILD_TESTS)
     add_test(NAME source COMMAND test_source)
     add_test(NAME cli_integration COMMAND test_cli_integration)
     set_tests_properties(scheduler cli_integration PROPERTIES TIMEOUT 45)
+    add_test(NAME package_policy COMMAND test_package_policy)
+    set_tests_properties(package_policy PROPERTIES TIMEOUT 45)
     add_test(NAME local_repo COMMAND test_local_repo)
     add_test(NAME aur_review COMMAND test_aur_review)
 endif()
