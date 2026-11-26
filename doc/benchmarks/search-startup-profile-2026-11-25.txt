@@ -1,0 +1,26 @@
+Diagnostic phase profile, not the repeated end-to-end benchmark.
+
+A controlled cached Firefox search used the same 126,659-name AUR dump and
+15,776-name repository corpus as the search optimization fixtures. AUR names
+without metadata initially had the old JSON placeholder representation; the
+526 matching Firefox packages had real metadata. Successful description-query
+timestamps avoided network traffic. Each query launched a fresh process.
+Temporary steady_clock timers were removed from the final source and binary.
+Nested phases must not be summed as independent measurements.
+
+Before compacting the cache, warm persisted-index command:
+profile aur-cache-read 457.905 ms
+profile index-decode 50.016 ms
+profile aur-index-load-or-build 67.048 ms
+profile index-decode 9.227 ms
+
+After one-time migration, warm persisted-index command:
+profile aur-cache-read 9.458 ms
+profile index-decode 60.751 ms
+profile aur-index-load-or-build 61.232 ms
+profile index-decode 13.548 ms
+
+The migrated metadata JSON was about 395 KiB. The full catalog was stored
+separately as about 1.9 MiB of names. This isolates the large JSON parsing and
+placeholder-object cost; the repeated benchmark reports quantify the combined
+end-to-end improvements, including later overlap and index-construction changes.

@@ -1,0 +1,105 @@
+{
+  "platform": "Linux-7.2.9-x86_64-with-glibc2.44",
+  "python": "3.14.10",
+  "packages_per_source": 10000,
+  "repetitions": 7,
+  "network_delay_ms": 25,
+  "binary_sha256": {
+    "/tmp/pacmkr-before-index": "a553068c478000bbb5762dfdb058ce4bcbce9e6f54036b862a13b343a14a8673",
+    "/home/seman/dev/pacmkr/build/pacmkr": "dbab74003ef965f0a3baecddb2fa01fe4ea34eb2cb300ca1aa9abb2b465c78d3"
+  },
+  "binaries": {
+    "/tmp/pacmkr-before-index": [
+      {
+        "query": "terminal",
+        "first_index_ms": 1916.259458,
+        "warm_median_ms": 1287.900815,
+        "warm_min_ms": 1150.26997,
+        "warm_max_ms": 1591.711072,
+        "warm_requests": 0,
+        "discovery_ms": 1448.437042,
+        "discovery_requests": 1,
+        "discovery_response_bytes": 161
+      },
+      {
+        "query": "termnal",
+        "first_index_ms": 1821.870566,
+        "warm_median_ms": 1521.283367,
+        "warm_min_ms": 1366.417836,
+        "warm_max_ms": 2002.426781,
+        "warm_requests": 0,
+        "discovery_ms": 1888.006055,
+        "discovery_requests": 1,
+        "discovery_response_bytes": 33
+      },
+      {
+        "query": "terminal emulator",
+        "first_index_ms": 1598.842799,
+        "warm_median_ms": 1247.551255,
+        "warm_min_ms": 1206.847033,
+        "warm_max_ms": 1461.120732,
+        "warm_requests": 0,
+        "discovery_ms": 1252.411352,
+        "discovery_requests": 1,
+        "discovery_response_bytes": 161
+      },
+      {
+        "query": "image viewer",
+        "first_index_ms": 1401.328034,
+        "warm_median_ms": 1360.048714,
+        "warm_min_ms": 1162.80713,
+        "warm_max_ms": 1827.925463,
+        "warm_requests": 0,
+        "discovery_ms": 1433.870742,
+        "discovery_requests": 1,
+        "discovery_response_bytes": 163
+      }
+    ],
+    "/home/seman/dev/pacmkr/build/pacmkr": [
+      {
+        "query": "terminal",
+        "first_index_ms": 114.291039,
+        "warm_median_ms": 91.452983,
+        "warm_min_ms": 86.089952,
+        "warm_max_ms": 96.903284,
+        "warm_requests": 0,
+        "discovery_ms": 137.234913,
+        "discovery_requests": 1,
+        "discovery_response_bytes": 161
+      },
+      {
+        "query": "termnal",
+        "first_index_ms": 112.552778,
+        "warm_median_ms": 89.216486,
+        "warm_min_ms": 81.677822,
+        "warm_max_ms": 97.444886,
+        "warm_requests": 0,
+        "discovery_ms": 150.221099,
+        "discovery_requests": 1,
+        "discovery_response_bytes": 33
+      },
+      {
+        "query": "terminal emulator",
+        "first_index_ms": 116.449679,
+        "warm_median_ms": 91.847371,
+        "warm_min_ms": 85.112204,
+        "warm_max_ms": 95.42251,
+        "warm_requests": 0,
+        "discovery_ms": 145.796979,
+        "discovery_requests": 1,
+        "discovery_response_bytes": 161
+      },
+      {
+        "query": "image viewer",
+        "first_index_ms": 117.435694,
+        "warm_median_ms": 88.654597,
+        "warm_min_ms": 83.004622,
+        "warm_max_ms": 98.989092,
+        "warm_requests": 0,
+        "discovery_ms": 140.538767,
+        "discovery_requests": 1,
+        "discovery_response_bytes": 163
+      }
+    ]
+  }
+}
