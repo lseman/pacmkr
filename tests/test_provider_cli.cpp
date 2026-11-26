@@ -105,6 +105,9 @@ int main() {
         {"actual-two", {{"Name", "actual-two"}, {"PackageBase", "split-recipe"}, {"Version", "2-1"}, {"Provides", {"virtual=2"}}, {"Depends", {"actual-one"}}}},
         {"alternative", {{"Name", "alternative"}, {"PackageBase", "unused-base"}, {"Version", "3-1"}, {"Provides", {"virtual=3"}}}}
     };
+    // An upgrade whose new version needs a package that only a fresh sync knows.
+    create("needs-repo", "pkgname=needs-repo\npkgver=1\npkgrel=1\narch=('any')\nmakedepends=('repo-only>=1')\n"
+        "package() { mkdir -p \"$pkgdir/usr/share/needs-repo\"; echo ok > \"$pkgdir/usr/share/needs-repo/file\"; }\n");
     // An upgrade whose new version needs an AUR-only build dependency.
     create("helper", "pkgname=helper\npkgver=1\npkgrel=1\narch=('any')\n"
         "package() { mkdir -p \"$pkgdir/usr/share/helper\"; echo helper > \"$pkgdir/usr/share/helper/file\"; }\n");
@@ -113,6 +116,8 @@ int main() {
     catalog["helper"] = {{"Name", "helper"}, {"PackageBase", "helper"}, {"Version", "1-1"}};
     catalog["tool-user"] = {{"Name", "tool-user"}, {"PackageBase", "tool-user"}, {"Version", "1-1"},
                             {"MakeDepends", {"helper>=1"}}};
+    catalog["needs-repo"] = {{"Name", "needs-repo"}, {"PackageBase", "needs-repo"}, {"Version", "1-1"},
+                             {"MakeDepends", {"repo-only>=1"}}};
     const auto upstream = base / "upstream";
     httplib::Server server;
     const auto port = server.bind_to_any_port("127.0.0.1");
@@ -194,6 +199,19 @@ int main() {
     assert(root_status == 0);
     assert(fs::is_regular_file(base / "root-checkout/split-recipe/PKGBUILD"));
     assert(cli({"-Q", "actual-one"}) != 0); // Virtual build-only target must remain uninstalled.
+    if (!clean) {
+        // The configured AUR directory is a default; --aur-dir overrides it.
+        const auto configuration = base / "xdg-config/pacmkr/config";
+        fs::create_directories(configuration.parent_path());
+        std::ofstream(configuration) << "aur_dir = " << (base / "configured-checkout").string() << "\n";
+        assert(build("virtual", base / "explicit-checkout", true) == 0);
+        assert(fs::is_regular_file(base / "explicit-checkout/split-recipe/PKGBUILD"));
+        assert(!fs::exists(base / "configured-checkout"));
+        assert(cli({"--aur", "--noreview", "--noconfirm", "--nodeps", "--force", "--lto=no", "--mold=no",
+            "--polly=no", "--graphite=no", "--provider", "virtual=actual-one", "virtual"}) == 0);
+        assert(fs::is_regular_file(base / "configured-checkout/split-recipe/PKGBUILD"));
+        fs::remove(configuration);
+    }
     if (clean) {
         fs::create_directory(base / "host-provider");
         std::ofstream(base / "host-provider/.PKGINFO") <<
@@ -325,6 +343,44 @@ int main() {
         const auto reasons = read(diagnostic);
         assert(reasons.find("helper\n") != std::string::npos);
         assert(reasons.find("tool-user\n") == std::string::npos);
+
+        const auto binaries = base / "binary-repository";
+        fs::create_directories(binaries);
+        fs::create_directories(db / "sync");
+        const auto publish = [&](const std::string& name) {
+            const auto content = base / ("repo-" + name);
+            fs::create_directory(content);
+            std::ofstream(content / ".PKGINFO") << "pkgname = " << name << "\npkgbase = " << name
+                << "\npkgver = 1-1\npkgdesc = repository fixture\nbuilddate = 1\nsize = 0\narch = any\n";
+            const auto archive = binaries / (name + "-1-1-any.pkg.tar");
+            assert(run({"bsdtar", "-cf", archive.string(), "-C", content.string(), ".PKGINFO"}, {}, diagnostic) == 0);
+            assert(run({"repo-add", (binaries / "binary.db.tar.gz").string(), archive.string()}, {}, diagnostic) == 0);
+        };
+        // The system's copy predates the package the upgrade needs.
+        publish("placeholder");
+        fs::copy_file(binaries / "binary.db.tar.gz", db / "sync/binary.db");
+        fs::last_write_time(db / "sync/binary.db", fs::file_time_type::clock::now() - std::chrono::hours(1));
+        publish("repo-only");
+        std::ofstream(base / "pacman.conf", std::ios::app)
+            << "[binary]\nServer = file://" << binaries.string() << "\n";
+        install_old("needs-repo");
+        for (const auto& entry : fs::directory_iterator(base / "packages")) fs::remove(entry.path());
+        upgrade.front() = "-Syu";
+        // Declining the review must leave the system databases untouched.
+        auto unreviewed = upgrade;
+        std::erase(unreviewed, "--noreview");
+        const auto stale = read(db / "sync/binary.db");
+        assert(cli(unreviewed) != 0);
+        assert(read(diagnostic).find("AUR review requires a terminal") != std::string::npos);
+        assert(read(db / "sync/binary.db") == stale);
+        const auto fresh = cli(upgrade);
+        if (fresh != 0) std::cerr << read(diagnostic);
+        assert(fresh == 0);
+        assert(read(db / "sync/binary.db") != stale);
+        assert(cli({"-Q", "needs-repo"}) == 0);
+        assert(read(diagnostic).find("needs-repo 1-1") != std::string::npos);
+        assert(cli({"-Qdq"}) == 0);
+        assert(read(diagnostic).find("repo-only\n") != std::string::npos);
     }
     server.stop();
     serving.join();

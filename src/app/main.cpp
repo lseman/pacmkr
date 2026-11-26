@@ -398,12 +398,12 @@ bool is_query_read(const std::vector<std::string>& args) {
         if (arg.size() >= 2 && arg[0] == '-' && arg[1] != '-') {
             char primary = arg[1];
             if (primary == 'Q') {
-                // -Qi, -Ql, -Qm, -Qe, -Qu, -Qs, -Qd, -Qt, -Qk, -Qx, -Qp, -Qc are read-only
+                // -Qi, -Ql, -Qm, -Qe, -Qu, -Qs, -Qd, -Qt, -Qk, -Qx, -Qp, -Qc, -Qq are read-only
                 for (size_t i = 2; i < arg.size(); ++i) {
                     char f = arg[i];
                     if (f == 'i' || f == 'l' || f == 'm' || f == 'e' || f == 'o' ||
                         f == 'u' || f == 's' || f == 'd' || f == 't' ||
-                        f == 'k' || f == 'x' || f == 'p' || f == 'c') {
+                        f == 'k' || f == 'x' || f == 'p' || f == 'c' || f == 'q') {
                         return true;
                     }
                 }
@@ -457,6 +457,7 @@ int run_sync_read(const std::vector<std::string>& args) {
 
     // Detect sub-operation
     bool do_search = false, do_info = false, do_list = false, do_groups = false;
+    bool quiet = false;
     int info_level = 0;
 
     for (auto& arg : args) {
@@ -468,9 +469,11 @@ int run_sync_read(const std::vector<std::string>& args) {
                     if (arg[i] == 'i') { do_info = true; ++info_level; }
                     if (arg[i] == 'l') do_list = true;
                     if (arg[i] == 'g') do_groups = true;
+                    if (arg[i] == 'q') quiet = true;
                 }
             }
         }
+        if (arg == "--quiet" || arg == "-q") quiet = true;
         if (arg == "--search") do_search = true;
         if (arg == "--info") { do_info = true; ++info_level; }
         if (arg == "--list") do_list = true;
@@ -519,6 +522,8 @@ int run_sync_read(const std::vector<std::string>& args) {
                         j["results"].push_back(pkg);
                     }
                     std::cout << json_output::serialize(j) << "\n";
+                } else if (quiet) {
+                    for (const auto& r : results) std::cout << r.name << "\n";
                 } else {
                     // Print unified results
                     for (size_t i = 0; i < results.size(); ++i) {
@@ -537,7 +542,7 @@ int run_sync_read(const std::vector<std::string>& args) {
 
                 // Interactive picker in TTY mode (text only)
                 bool is_tty = isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0;
-                if (is_tty && !results.empty()) {
+                if (!quiet && !json_mode && is_tty && !results.empty()) {
                     std::cout << "\n==> Type a number to select, or Enter for first result, Esc to cancel\n";
 
                     // Simple number-based selection on unified results
@@ -615,7 +620,8 @@ int run_sync_read(const std::vector<std::string>& args) {
         if (do_list) {
             auto pkgs = alpm::list_sync_packages();
             for (auto& p : pkgs) {
-                std::cout << p.db << "/" << p.name << "  " << p.version << "\n";
+                if (quiet) std::cout << p.name << "\n";
+                else std::cout << p.db << "/" << p.name << "  " << p.version << "\n";
             }
         }
 
@@ -719,12 +725,12 @@ int run_query_read(const std::vector<std::string>& args,
             const auto& targets = parsed_targets;
             if (targets.empty()) {
                 for (const auto& pkg : alpm::get_local_packages())
-                    std::cout << pkg.name << " " << pkg.version << "\n";
+                    std::cout << pkg.name << (do_quiet ? "" : " " + pkg.version) << "\n";
             } else {
                 for (const auto& target : targets) {
                     const auto pkg = alpm::get_local_package(target);
                     if (!pkg) { std::cerr << "error: package '" << target << "' was not found\n"; return 1; }
-                    std::cout << pkg->name << " " << pkg->version << "\n";
+                    std::cout << pkg->name << (do_quiet ? "" : " " + pkg->version) << "\n";
                 }
             }
         }
@@ -746,7 +752,7 @@ int run_query_read(const std::vector<std::string>& args,
             if (!pkgname.empty()) {
                 auto files = alpm::list_package_files(pkgname);
                 for (auto& f : files) {
-                    std::cout << pkgname << " " << f << "\n";
+                    std::cout << (do_quiet ? "" : pkgname + " ") << '/' << f << "\n";
                 }
             }
         }
@@ -796,8 +802,9 @@ int run_query_read(const std::vector<std::string>& args,
         if (do_upgrades) {
             auto upgrades = alpm::get_upgrades();
             for (auto& u : upgrades) {
-                std::cout << u.name << " " << u.installed_version << " -> "
-                          << u.repo_version << "\n";
+                std::cout << u.name;
+                if (!do_quiet) std::cout << " " << u.installed_version << " -> " << u.repo_version;
+                std::cout << "\n";
             }
         }
 
@@ -813,7 +820,7 @@ int run_query_read(const std::vector<std::string>& args,
                     std::transform(n_lower.begin(), n_lower.end(), n_lower.begin(), ::tolower);
                     if (n_lower.find(q_lower) != std::string::npos ||
                         (p.desc.find(query) != std::string::npos)) {
-                        std::cout << p.name << " " << p.version << "\n";
+                        std::cout << p.name << (do_quiet ? "" : " " + p.version) << "\n";
                     }
                 }
             }
@@ -899,11 +906,18 @@ int run_upgrade(const cli::Cli& cli) {
         ? "Syncing databases & upgrading repositories"
         : "Upgrading repository packages");
 
-    // Start the network portion early, but do not mutate the system until all
-    // AUR metadata has resolved and every changed build file has been reviewed.
+    // Do not mutate the system until all AUR metadata has resolved and every
+    // changed build file has been reviewed. With -y, plan against a private
+    // refresh so dependencies resolve against what is about to be installed.
+    std::optional<alpm::PlanningDatabase> planning;
+    if (cli.refresh_db && geteuid() != 0) {
+        terminal::info("Refreshing a private copy of the databases for planning");
+        planning.emplace();
+    }
     auto ootd_future = deps::detect_out_of_date_async();
 
     auto upgrade_repositories = [&]() -> int {
+        planning.reset();  // Transactions use the system databases.
         if (geteuid() != 0 && alpm::uses_system_root()) {
             auto arguments = operations::repo_upgrade_args(cli.refresh_db, cli.noconfirm);
             arguments.insert(arguments.begin(), "--native-repo-upgrade");
@@ -1299,7 +1313,7 @@ int run_sync_install(const cli::Cli& cli) {
 
 /// Apply user config defaults to CLI args.
 cli::Cli apply_user_config(cli::Cli cli, const config::UserConfig& cfg) {
-    if (!cli.aur_dir.empty() && cfg.aur_dir.has_value()) {
+    if (cli.aur_dir.empty() && cfg.aur_dir.has_value()) {
         cli.aur_dir = *cfg.aur_dir;
     }
 
@@ -1437,7 +1451,8 @@ int main(int argc, char* argv[]) {
 
     // Initialize AUR cache only after any required privilege re-exec, so the
     // authorization prompt is immediate and initialization is not duplicated.
-    aur_cache::init();
+    // Local queries skip it: they need no AUR metadata and no network.
+    if (!is_query_read(raw_args) || has_aur_flags(raw_args)) aur_cache::init();
 
     if (raw_args == std::vector<std::string>{"--native-system-upgrade"}) {
         try {

@@ -246,6 +246,7 @@ constexpr OptDef opts[] = {
 
     // Installed AUR/local PKGBUILD packages
     {"--list-foreign", nullptr, false},
+    {"--quiet", "-q", false},
     {"--orphans", nullptr, false},
 
     // Build flags
@@ -304,6 +305,7 @@ constexpr ShortFlagMap sync_flags[] = {
     {'g', "sync-groups"},
     {'w', "sync-download"},
     {'f', "sync-force"},
+    {'q', "quiet"},
 };
 
 constexpr ShortFlagMap files_flags[] = {

@@ -748,6 +748,58 @@ void reload() {
     init(root, database, configuration);
 }
 
+PlanningDatabase::PlanningDatabase() {
+    namespace fs = std::filesystem;
+    if (!g_handle) throw alpm_error("libalpm not initialized");
+    root_ = alpm_option_get_root(g_handle);
+    database_ = alpm_option_get_dbpath(g_handle);
+    config_ = g_config_path;
+    const char* xdg = std::getenv("XDG_CACHE_HOME");
+    const char* home = std::getenv("HOME");
+    if ((!xdg || !*xdg) && (!home || !*home))
+        throw alpm_error("set HOME or XDG_CACHE_HOME to plan an upgrade");
+    // Kept per user and per real database so later refreshes are conditional.
+    const auto cache = xdg && *xdg ? fs::path(xdg) : fs::path(home) / ".cache";
+    const auto planning = cache / "pacmkr/planning" / std::to_string(std::hash<std::string>{}(database_));
+    fs::create_directories(planning / "sync");
+    if (!fs::is_symlink(planning / "local"))
+        fs::create_directory_symlink(fs::path(database_) / "local", planning / "local");
+    // Start from the system's copy whenever it is newer. Preserving its time
+    // keeps the conditional download honest.
+    if (const auto real = fs::path(database_) / "sync"; fs::is_directory(real)) {
+        for (const auto& entry : fs::directory_iterator(real)) {
+            const auto name = entry.path().filename().string();
+            if (!name.ends_with(".db") && !name.ends_with(".db.sig")) continue;
+            const auto copy = planning / "sync" / name;
+            const auto modified = fs::last_write_time(entry.path());
+            if (fs::exists(copy) && fs::last_write_time(copy) >= modified) continue;
+            fs::copy_file(entry.path(), copy, fs::copy_options::overwrite_existing);
+            fs::last_write_time(copy, modified);
+        }
+    }
+    shutdown();
+    try {
+        init(root_, planning.string() + "/", config_);
+        auto* databases = alpm_get_syncdbs(g_handle);
+        if (databases && alpm_db_update(g_handle, databases, 0) < 0)
+            throw alpm_error(last_error("cannot refresh databases to plan the upgrade"));
+    } catch (...) {
+        restore();
+        throw;
+    }
+}
+
+PlanningDatabase::~PlanningDatabase() { restore(); }
+
+void PlanningDatabase::restore() noexcept {
+    try {
+        shutdown();
+        init(root_, database_, config_);
+    } catch (const std::exception& e) {
+        std::cerr << "error: cannot reopen the package database: " << e.what() << '\n';
+    }
+}
+
 void shutdown() {
     if (g_handle) { alpm_release(g_handle); g_handle = nullptr; }
     g_hold_packages.clear();
@@ -1564,24 +1616,40 @@ int install_sync_packages(const std::vector<std::string>& makedeps,
 
     if (all_deps.empty()) return 0;  // Nothing to install.
 
-    // Filter out already-installed packages and packages from official repos.
-    std::vector<std::string> to_install;
-    for (const auto& dep : all_deps) {
-        const auto name = parse_dep_spec_alpm(dep);
-        if (name.empty()) continue;
-        
-        // Check if already installed (honors version constraints via full spec).
-        if (local_satisfier(dep).has_value()) continue;
-        
-        to_install.push_back(name);
-    }
+    // Check what is already installed (honors version constraints and provides).
+    std::vector<std::string> missing;
+    for (const auto& dep : all_deps)
+        if (!dep.empty() && !local_satisfier(dep)) missing.push_back(dep);
 
-    if (to_install.empty()) return 0;  // All deps satisfied.
+    if (missing.empty()) return 0;  // All deps satisfied.
+
+    // Resolve like pacman: a literal package name wins over providers, version
+    // constraints apply, and one chosen package may cover several entries.
+    auto* databases = alpm_get_syncdbs(g_handle);
+    std::stable_partition(missing.begin(), missing.end(), [databases](const auto& dep) {
+        const auto name = parse_dep_spec_alpm(dep);
+        for (auto* item = databases; item; item = item->next)
+            if (alpm_db_get_pkg(static_cast<alpm_db_t*>(item->data), name.c_str())) return true;
+        return false;
+    });
+    struct Chosen { alpm_list_t* packages{}; ~Chosen() { alpm_list_free(packages); } } chosen;
+    std::vector<std::string> to_install, descriptions;
+    for (const auto& dep : missing) {
+        if (alpm_find_satisfier(chosen.packages, dep.c_str())) continue;
+        g_no_confirm = no_confirm;  // For an ignored-package question.
+        auto* package = alpm_find_dbs_satisfier(g_handle, databases, dep.c_str());
+        g_no_confirm = false;
+        if (!package) throw alpm_error("no repository package satisfies dependency '" + dep + "'");
+        chosen.packages = alpm_list_add(chosen.packages, package);
+        const std::string name = alpm_pkg_get_name(package);
+        to_install.push_back(name);
+        descriptions.push_back(name == parse_dep_spec_alpm(dep) ? name : name + " (for " + dep + ")");
+    }
 
     terminal::info("Installing " + std::to_string(to_install.size()) +
                    " build dependency(ies)...");
-    for (const auto& pkg : to_install) {
-        std::cout << "  - " << pkg << "\n";
+    for (const auto& description : descriptions) {
+        std::cout << "  - " << description << "\n";
     }
 
     if (geteuid() != 0 && uses_system_root()) {

@@ -413,8 +413,8 @@ static void incremental_update() {
 
     if (stale_names.empty()) return;  // Everything is fresh.
 
-    terminal::info("Refreshing " + std::to_string(stale_names.size()) +
-                   " stale AUR package(s)...");
+    // Status goes to stderr so it never mixes into names-only or JSON output.
+    std::cerr << "==> Refreshing " << stale_names.size() << " stale AUR package(s)...\n";
 
     const auto result = aur_rpc::info(stale_names);
     apply_info(result);

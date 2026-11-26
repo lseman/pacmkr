@@ -10,6 +10,21 @@
 
 namespace pacmkr::alpm {
 
+/// While alive, the library reads a private, freshly refreshed copy of the sync
+/// databases beside the real local database, so an upgrade can be planned
+/// without changing the system. Destruction restores the real databases. Do not
+/// run transactions while one exists.
+class PlanningDatabase {
+public:
+    PlanningDatabase();
+    ~PlanningDatabase();
+    PlanningDatabase(const PlanningDatabase&) = delete;
+    PlanningDatabase& operator=(const PlanningDatabase&) = delete;
+private:
+    void restore() noexcept;
+    std::string root_, database_, config_;
+};
+
 /// Independent read-only metadata view of a prepared build root. Installed and
 /// repository satisfiers come from that root, leaving the host handle intact.
 class ReadOnlyDatabase {

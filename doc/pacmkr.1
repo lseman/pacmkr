@@ -154,8 +154,11 @@ Search the AUR and print ranked results.
 Cap the number of search results shown.
 .TP
 .BI \-\-aur\-dir " DIR"
-Directory for AUR git clones and build trees. Defaults to
-.IR ~/.cache/pacmkr/aur .
+Directory for AUR git clones and build trees. Overrides
+.B aur_dir
+from the user configuration. Without either,
+.I aur
+in the current directory is used.
 .TP
 .BR \-u ", " \-\-refresh
 When combined with a sync upgrade, also rebuild installed foreign packages
@@ -281,6 +284,17 @@ All fetches finish before serial review and recipe evaluation.
 Build logs for every attempt are written under
 .IR ~/.cache/pacmkr/logs/ .
 .SH TRANSACTION OPTIONS
+.PP
+With
+.BR \-Syu ,
+an unprivileged run first refreshes a private copy of the repository databases
+and plans AUR updates and their dependencies against it. The system databases
+change only after all AUR files have been reviewed.
+.TP
+.BR \-q ", " \-\-quiet
+Print names only for queries, searches and repository listings, or file paths
+only with
+.BR \-Ql .
 .TP
 .B \-\-needed
 Do not reinstall targets that are already up to date.
@@ -378,7 +392,7 @@ on success and non\-zero when an operation, build, or transaction fails.
 .SH EXAMPLES
 .TP
 Full system upgrade, repositories and AUR:
-.B sudo pacmkr \-Syu
+.B pacmkr \-Syu
 .TP
 Search repositories and the AUR together:
 .B pacmkr \-Ss terminal

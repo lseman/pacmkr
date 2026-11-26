@@ -21,14 +21,16 @@ namespace fs = std::filesystem;
 struct Fixture {
     fs::path base, config;
 
-    // Runs pacmkr, returning its exit status and combined output.
-    std::pair<int, std::string> run(const std::vector<std::string>& arguments) const {
+    // Runs pacmkr, returning its exit status and output (stderr optional).
+    std::pair<int, std::string> run(const std::vector<std::string>& arguments, bool errors = true) const {
         const auto output = base / "output";
         const pid_t child = fork();
         assert(child >= 0);
         if (child == 0) {
             const int fd = open(output.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-            assert(fd >= 0 && dup2(fd, STDOUT_FILENO) >= 0 && dup2(fd, STDERR_FILENO) >= 0);
+            const int discarded = open("/dev/null", O_WRONLY);
+            assert(fd >= 0 && discarded >= 0 && dup2(fd, STDOUT_FILENO) >= 0 &&
+                   dup2(errors ? fd : discarded, STDERR_FILENO) >= 0);
             std::vector<std::string> storage{PACMKR_TEST_EXECUTABLE, "--config", config.string()};
             storage.insert(storage.end(), arguments.begin(), arguments.end());
             std::vector<char*> argv;
@@ -45,8 +47,8 @@ struct Fixture {
     }
 
     std::set<std::string> lines(const std::vector<std::string>& arguments) const {
-        const auto [status, text] = run(arguments);
-        if (status != 0) std::cerr << text;
+        const auto [status, text] = run(arguments, false);
+        if (status != 0) std::cerr << run(arguments).second;
         assert(status == 0);
         std::set<std::string> result;
         std::istringstream input(text);
@@ -255,6 +257,35 @@ int main() {
     assert(fixture.installed("bystander"));
     const auto rejected = fixture.run({"--build", "--rmdeps", "--checkpoint", (base / "plan").string()});
     assert(rejected.first != 0 && rejected.second.find("--rmdeps cannot be combined") != std::string::npos);
+    // ─── Virtual and versioned build dependencies ────────────────
+    const auto publish = [&](const fs::path& package) {
+        fs::copy_file(package, repository / package.filename(), fs::copy_options::overwrite_existing);
+        assert(std::system(("repo-add '" + (repository / "fixture.db.tar.gz").string() + "' '" +
+            (repository / package.filename()).string() + "' >/dev/null 2>&1").c_str()) == 0);
+    };
+    const auto synchronize = [&] {
+        fs::copy_file(repository / "fixture.db.tar.gz", base / "db/sync/fixture.db",
+                      fs::copy_options::overwrite_existing);
+    };
+    publish(fixture.archive("toolchain", "provides = virtual-tool=2\n"));
+    synchronize();
+    const auto depend_on = [&](const std::string& dependencies) {
+        std::ofstream(build_dir / "PKGBUILD") <<
+            "pkgname=built\npkgver=1.0\npkgrel=1\narch=('any')\n"
+            "depends=('runtime')\nmakedepends=(" << dependencies << ")\npackage() { :; }\n";
+        return fixture.run(with_removal);
+    };
+    const auto provided = depend_on("'virtual-tool>=2'");
+    if (provided.first != 0) std::cerr << provided.second;
+    assert(provided.first == 0 && provided.second.find("toolchain (for virtual-tool>=2)") != std::string::npos);
+    assert(!fixture.installed("toolchain"));  // Removed again by --rmdeps.
+    // A literal request and a virtual one share the same package.
+    const auto shared = depend_on("'virtual-tool' 'toolchain'");
+    if (shared.first != 0) std::cerr << shared.second;
+    assert(shared.first == 0 && shared.second.find("(for virtual-tool") == std::string::npos);
+    const auto unavailable = depend_on("'virtual-tool>=3'");
+    assert(unavailable.first != 0 && unavailable.second.find(
+        "no repository package satisfies dependency 'virtual-tool>=3'") != std::string::npos);
     fs::current_path(previous);
     assert(setenv("PATH", old_path.c_str(), 1) == 0);
 
@@ -269,6 +300,48 @@ int main() {
     const auto replaced = fixture.run({"--native-repo-upgrade", "-Su", "--noconfirm"});
     if (replaced.first != 0) std::cerr << replaced.second;
     assert(replaced.first == 0 && fixture.installed("successor") && !fixture.installed("predecessor"));
+
+    // ─── Quiet output is names only, with nothing else on stdout ─
+    publish(fixture.archive("successor", "replaces = predecessor\n", "2.0-1"));
+    synchronize();
+    // A stale AUR entry must neither refresh nor print during a local query.
+    fs::create_directories(base / "xdg-cache/pacmkr");
+    std::ofstream(base / "xdg-cache/pacmkr/aur-cache.json") << nlohmann::json{
+        {"packages", nlohmann::json::object()}, {"checked", {{"successor", 1}}},
+        {"search_index_complete", true}};
+    std::set<std::string> names;
+    for (const auto& line : fixture.lines({"-Q"})) names.insert(line.substr(0, line.find(' ')));
+    assert(names.contains("successor") && fixture.lines({"-Qq"}) == names);
+    assert(fixture.lines({"--query", "--quiet"}) == names);
+    assert(fixture.run({"-Qq"}).second.find("Refreshing") == std::string::npos);
+    assert((fixture.lines({"-Qq", "successor"}) == std::set<std::string>{"successor"}));
+    assert((fixture.lines({"-Qsq", "successor"}) == std::set<std::string>{"successor"}));
+    assert((fixture.lines({"-Quq"}) == std::set<std::string>{"successor"}));
+    const auto files = fixture.lines({"-Qlq", "successor"});
+    assert(files.contains("/usr/share/successor/file"));
+    for (const auto& file : files) assert(file.starts_with('/'));
+    assert(fixture.lines({"-Ql", "successor"}).contains("successor /usr/share/successor/file"));
+    assert((fixture.lines({"-Ssq", "toolchain"}) == std::set<std::string>{"toolchain"}));
+    const auto listed = fixture.lines({"-Slq"});
+    assert(listed.contains("toolchain") && listed.contains("runtime"));
+    for (const auto& name : listed) assert(name.find(' ') == std::string::npos);
+
+    // ─── -Syu plans against what the refresh will install ────────
+    // "migrated" moved from the AUR into a repository since the last sync.
+    assert(fixture.run({"-U", "--noconfirm", "--", fixture.archive("migrated", {}, "0.9-1").string()}).first == 0);
+    fs::last_write_time(base / "db/sync/fixture.db",
+                        fs::file_time_type::clock::now() - std::chrono::hours(1));
+    publish(fixture.archive("migrated"));
+    std::ofstream(base / "xdg-cache/pacmkr/aur-cache.json") << nlohmann::json{
+        {"packages", {{"migrated", {{"Name", "migrated"}, {"PackageBase", "migrated"}, {"Version", "2.0-1"}}}}},
+        {"checked", {{"migrated", std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()}}},
+        {"search_index_complete", true}};
+    const auto refreshed = fixture.run({"-Syu", "--noconfirm"});
+    if (refreshed.first != 0) std::cerr << refreshed.second;
+    assert(refreshed.first == 0);
+    assert(refreshed.second.find("AUR packages are already current") != std::string::npos);
+    assert(fixture.lines({"-Q", "migrated"}).contains("migrated 1.0-1"));
 
     fs::remove_all(base);
     std::cout << "package policy checks passed\n";
