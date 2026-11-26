@@ -269,55 +269,17 @@ void search_aur(const std::string& query, unsigned int limit, bool json_mode) {
         return;
     }
 
-    // Check if we're in TTY mode
-    bool is_tty = isatty(STDOUT_FILENO) != 0;
-
-    if (is_tty && !results.empty()) {
-        // Interactive picker
-        std::cout << "\n==> Searching AUR for '" << query << "':\n";
-        std::cout << "     Type a number to select, or Esc to cancel\n\n";
-
-        unsigned int count = std::min(limit, static_cast<unsigned int>(results.size()));
-        for (unsigned int i = 0; i < count; ++i) {
-            auto desc = results[i].desc.value_or("No description");
-            if (desc.size() > 60) desc = desc.substr(0, 57) + "...";
-            std::cout << "  " << (i + 1) << ". " << results[i].name
-                      << " — " << desc << " (votes: " << results[i].numvotes
-                      << ", pop: " << results[i].popularity
-                      << ", rel: " << results[i].relevance_score << ")\n";
-        }
-
-        std::cout << "\nSelect: ";
-        std::string input;
-        std::getline(std::cin, input);
-
-        try {
-            const size_t idx = std::stoul(input) - 1;
-            if (idx < count) {
-                auto& pkg = results[idx];
-                std::cout << "\n==> Selected: " << pkg.name << "\n";
-                std::cout << "     PKGBUILD will be downloaded.\n";
-                std::cout << "     To build: pacmkr --aur " << pkg.name << "\n";
-            } else {
-                std::cout << "Invalid selection.\n";
-            }
-        } catch (...) {
-            std::cout << "No package selected.\n";
-        }
-    } else {
-        // List mode
-        std::cout << "\n" << results.size() << " result(s) for '" << query << "':\n\n";
-        unsigned int count = std::min(limit, static_cast<unsigned int>(results.size()));
-        for (unsigned int i = 0; i < count; ++i) {
-            auto desc = results[i].desc.value_or("No description");
-            if (desc.size() > 60) desc = desc.substr(0, 57) + "...";
-            std::cout << "  " << (i + 1) << ". " << results[i].name
-                      << " — " << desc << " (votes: " << results[i].numvotes
-                      << ", pop: " << results[i].popularity
-                      << ", rel: " << results[i].relevance_score << ")\n";
-        }
-        std::cout << "\nTo build a package: pacmkr --aur <package-name>\n";
+    std::cout << "\n" << results.size() << " result(s) for '" << query << "':\n\n";
+    unsigned int count = std::min(limit, static_cast<unsigned int>(results.size()));
+    for (unsigned int i = 0; i < count; ++i) {
+        auto desc = results[i].desc.value_or("No description");
+        if (desc.size() > 60) desc = desc.substr(0, 57) + "...";
+        std::cout << "  " << (i + 1) << ". " << results[i].name
+                  << " — " << desc << " (votes: " << results[i].numvotes
+                  << ", pop: " << results[i].popularity
+                  << ", rel: " << results[i].relevance_score << ")\n";
     }
+    std::cout << "\nTo build a package: pacmkr --aur <package-name>\n";
 }
 
 void hybrid_sync_search(const std::string& query, unsigned int limit, bool json_mode) {

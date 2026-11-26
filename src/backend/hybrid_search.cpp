@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <future>
+#include <map>
 #include <unistd.h>
 
 namespace pacmkr::hybrid_search {
@@ -83,6 +84,10 @@ std::vector<Result> search(const std::string& query, unsigned int limit) {
             return std::tolower(a) == b;
         });
     };
+    // Repository documents arrive in pacman.conf order, which decides between
+    // equally relevant builds of one package just as it does for installation.
+    std::map<std::string, std::size_t> priority;
+    for (const auto& pkg : repo_packages) priority.emplace(pkg.origin_db, priority.size());
     std::sort(results.begin(), results.end(), [&](const Result& a, const Result& b) {
         if (exact(a.name) != exact(b.name)) return exact(a.name);
         if (a.relevance_score != b.relevance_score) return a.relevance_score > b.relevance_score;
@@ -90,7 +95,8 @@ std::vector<Result> search(const std::string& query, unsigned int limit) {
         if (a.popularity != b.popularity) return a.popularity > b.popularity;
         if (a.numvotes != b.numvotes) return a.numvotes > b.numvotes;
         if (a.name != b.name) return a.name < b.name;
-        return a.origin_db < b.origin_db;
+        if (a.source != Source::Repository) return false;
+        return priority.at(a.origin_db) < priority.at(b.origin_db);
     });
     if (results.size() > limit) results.resize(limit);
     return results;

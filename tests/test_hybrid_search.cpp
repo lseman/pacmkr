@@ -85,6 +85,15 @@ int main() {
     added.desc = "star catalog";
     repositories.push_back(added);
     assert(hybrid_search::search("astronomy", 1).front().name == "astronomy");
+    // Repository priority, not the alphabet, orders builds of one package.
+    added.name = "compiler";
+    added.desc = "builds programs";
+    added.origin_db = "zeta";
+    repositories.push_back(added);
+    added.origin_db = "alpha";
+    repositories.push_back(added);
+    const auto builds = hybrid_search::search("compiler", 2);
+    assert(builds.size() == 2 && builds[0].origin_db == "zeta" && builds[1].origin_db == "alpha");
     if (previous_cache) setenv("XDG_CACHE_HOME", previous_cache->c_str(), 1);
     else unsetenv("XDG_CACHE_HOME");
     std::filesystem::remove_all(temporary);

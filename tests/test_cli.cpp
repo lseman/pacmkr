@@ -46,6 +46,37 @@ void test_root_requirement_detection() {
     assert(!requires_root({"--aur", "pkg"}));
 }
 
+void test_shorthand_forms() {
+    using pacmkr::operations::classify_shorthand;
+    using Shorthand = pacmkr::operations::Shorthand;
+    assert(classify_shorthand({}) == Shorthand::Upgrade);
+    assert(classify_shorthand({"--noconfirm", "--devel", "--ignore", "linux"}) == Shorthand::Upgrade);
+    assert(classify_shorthand({"--config=/etc/pacman.conf", "--dry-run"}) == Shorthand::Upgrade);
+    assert(classify_shorthand({"firefox"}) == Shorthand::Search);
+    // Words that are also subcommands elsewhere are still search terms.
+    assert(classify_shorthand({"repo", "tool"}) == Shorthand::Search);
+    assert(classify_shorthand({"--limit", "20", "firefox", "--noreview"}) == Shorthand::Search);
+    // Operations, actions, unknown options and mismatches are left alone.
+    for (const auto& arguments : std::vector<std::vector<std::string>>{
+             {"-Syu"}, {"-Ss", "x"}, {"-Q"}, {"--aur", "x"}, {"--build"}, {"-G", "x"}, {"--search", "x"},
+             {"--help"}, {"--version"}, {"--flags"}, {"--cleanup"}, {"--orphans"}, {"-u"},
+             {"--printsrcinfo"}, {"--noconfrim"}, {"--hlep", "x"}, {"--", "KEY=1"}, {"--ignore"},
+             {"--limit", "3"}, {"--devel", "x"}, {"--noconfirm=1"}, {""},
+             {"--native-repo-install", "-S", "x"}})
+        assert(classify_shorthand(arguments) == Shorthand::None);
+}
+
+void test_menu_selection() {
+    using pacmkr::operations::parse_selection;
+    using Choices = std::vector<std::size_t>;
+    assert(parse_selection("", 5) == Choices{});
+    assert(parse_selection("1 3 5-7", 7) == (Choices{1, 3, 5, 6, 7}));
+    assert(parse_selection(" 3,1,3 2-3 ", 3) == (Choices{3, 1, 2}));
+    for (const auto* invalid : {"0", "8", "3-1", "1-", "-2", "a", "1 b", "1-2-3", "1.5",
+                                "99999999999999999999999"})
+        assert(!parse_selection(invalid, 7));
+}
+
 void test_syu_parse_and_transaction() {
     auto cli = parse({"pacmkr", "-Syu"});
     assert(cli.operation == pacmkr::cli::Cli::Op::Sync);
@@ -240,6 +271,8 @@ int main() {
     test_sync_upgrade_detection();
     test_root_requirement_detection();
     test_syu_parse_and_transaction();
+    test_shorthand_forms();
+    test_menu_selection();
     test_foreign_package_query();
     test_pacman_repository_parsing();
     test_pacman_options_parsing();

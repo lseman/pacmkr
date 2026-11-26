@@ -605,15 +605,24 @@ std::optional<Package> get_local_package(const std::string& name) {
     return pkg_from_alpm(pkg, "local");
 }
 
-std::optional<Package> get_sync_package(const std::string& name) {
-    if (!g_handle) throw alpm_error("libalpm not initialized");
+/// Find "name", or pacman's "repository/name", in repository priority order.
+static alpm_pkg_t* find_sync_target(const std::string& target) {
+    const auto slash = target.find('/');
+    const auto repository = slash == std::string::npos ? std::string{} : target.substr(0, slash);
+    const auto name = slash == std::string::npos ? target : target.substr(slash + 1);
     for (alpm_list_t* it = alpm_get_syncdbs(g_handle); it; it = it->next) {
         auto* db = static_cast<alpm_db_t*>(it->data);
-        if (!db) continue;
-        auto* pkg = alpm_db_get_pkg(db, name.c_str());
-        if (pkg) return pkg_from_alpm(pkg, alpm_db_get_name(db));
+        if (!db || (!repository.empty() && repository != alpm_db_get_name(db))) continue;
+        if (auto* package = alpm_db_get_pkg(db, name.c_str())) return package;
     }
-    return std::nullopt;
+    return nullptr;
+}
+
+std::optional<Package> get_sync_package(const std::string& name) {
+    if (!g_handle) throw alpm_error("libalpm not initialized");
+    auto* pkg = find_sync_target(name);
+    if (!pkg) return std::nullopt;
+    return pkg_from_alpm(pkg, alpm_db_get_name(alpm_pkg_get_db(pkg)));
 }
 
 // ─── Public API ──────────────────────────────────────────────────────
@@ -901,9 +910,7 @@ int install(const std::vector<std::string>& packages, bool needed, bool no_confi
     apply_transaction_options(ignore, ignore_groups, overwrite);
     Transaction tx(needed ? ALPM_TRANS_FLAG_NEEDED : 0, no_confirm);
     for (const auto& name : packages) {
-        alpm_pkg_t* found = nullptr;
-        for (auto* it = alpm_get_syncdbs(g_handle); it && !found; it = it->next)
-            found = alpm_db_get_pkg(static_cast<alpm_db_t*>(it->data), name.c_str());
+        auto* found = find_sync_target(name);
         if (!found) throw alpm_error("repository package not found: " + name);
         if (alpm_add_pkg(g_handle, found) < 0) throw alpm_error(last_error("cannot add " + name));
     }
@@ -950,9 +957,7 @@ int download(const std::vector<std::string>& packages, bool sysupgrade, bool no_
     if (sysupgrade && alpm_sync_sysupgrade(g_handle, 0) < 0)
         throw alpm_error(last_error("cannot calculate system upgrade"));
     for (const auto& name : packages) {
-        alpm_pkg_t* found = nullptr;
-        for (auto* it = alpm_get_syncdbs(g_handle); it && !found; it = it->next)
-            found = alpm_db_get_pkg(static_cast<alpm_db_t*>(it->data), name.c_str());
+        auto* found = find_sync_target(name);
         if (!found) throw alpm_error("repository package not found: " + name);
         if (alpm_add_pkg(g_handle, found) < 0) throw alpm_error(last_error("cannot add " + name));
     }

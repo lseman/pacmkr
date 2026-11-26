@@ -3,7 +3,14 @@
 pacmkr \- fast package manager and AUR helper for Arch Linux
 .SH SYNOPSIS
 .B pacmkr
-.RI [ operation ]
+.RI [ options ]
+.br
+.B pacmkr
+.RI [ options ]
+.IR term ...
+.br
+.B pacmkr
+.I operation
 .RI [ options ]
 .RI [ targets ...]
 .br
@@ -25,6 +32,29 @@ work as they do there. Options that are specific to pacmkr \(em AUR
 integration, build optimization, and local build control \(em are described
 below.
 .SH OPERATIONS
+.PP
+With no operation and no terms,
+.B pacmkr
+runs a system upgrade, the same as
+.BR \-Syu .
+Upgrade options such as
+.BR \-\-devel ", " \-\-ignore " and " \-\-dry\-run
+may be given.
+.PP
+With search terms and no operation,
+.B pacmkr
+lists matching repository and AUR packages, numbered with the best match last,
+and installs the ones you choose (for example
+.IR "1 3 5\-7" )
+through the usual review and transaction steps. Enter cancels. Without a
+terminal it only prints the list.
+.B \-Ss
+never prompts. An unrecognized option starts neither an upgrade nor a search.
+.PP
+An install target may name its source as
+.IR repository / name
+or
+.BI aur/ name .
 .TP
 .BR \-S ", " \-\-sync
 Synchronize packages. Install named targets, searching official repositories

@@ -381,6 +381,22 @@ int main() {
         assert(read(diagnostic).find("needs-repo 1-1") != std::string::npos);
         assert(cli({"-Qdq"}) == 0);
         assert(read(diagnostic).find("repo-only\n") != std::string::npos);
+
+        // "repository/name" and "aur/name" pick between two builds of a name.
+        publish("helper");
+        fs::copy_file(binaries / "binary.db.tar.gz", db / "sync/binary.db", fs::copy_options::overwrite_existing);
+        for (const auto& entry : fs::directory_iterator(base / "packages")) fs::remove(entry.path());
+        assert(cli({"-R", "--noconfirm", "helper"}) == 0);
+        const auto install_from = [&](const std::string& target) {
+            const auto status = cli({"-S", "--aur-dir", checkouts.string(), "--noreview", "--noconfirm",
+                "--nodeps", "--force", "--lto=no", "--mold=no", "--polly=no", "--graphite=no", target});
+            if (status != 0) std::cerr << read(diagnostic);
+            assert(status == 0);
+            assert(cli({"-Qlq", "helper"}) == 0);
+            return read(diagnostic).find("/usr/share/helper/file") != std::string::npos;
+        };
+        assert(!install_from("binary/helper"));
+        assert(install_from("aur/helper"));
     }
     server.stop();
     serving.join();

@@ -8,6 +8,9 @@
 #include <filesystem>
 #include <fstream>
 #include <fcntl.h>
+#include <csignal>
+#include <poll.h>
+#include <pty.h>
 #include <iostream>
 #include <set>
 #include <sstream>
@@ -31,8 +34,12 @@ struct Fixture {
             const int discarded = open("/dev/null", O_WRONLY);
             assert(fd >= 0 && discarded >= 0 && dup2(fd, STDOUT_FILENO) >= 0 &&
                    dup2(errors ? fd : discarded, STDERR_FILENO) >= 0);
-            std::vector<std::string> storage{PACMKR_TEST_EXECUTABLE, "--config", config.string()};
-            storage.insert(storage.end(), arguments.begin(), arguments.end());
+            // The elevated child's mode flag must come first.
+            const bool native = !arguments.empty() && arguments.front().starts_with("--native-repo-");
+            std::vector<std::string> storage{PACMKR_TEST_EXECUTABLE};
+            if (native) storage.push_back(arguments.front());
+            storage.insert(storage.end(), {"--config", config.string()});
+            storage.insert(storage.end(), arguments.begin() + (native ? 1 : 0), arguments.end());
             std::vector<char*> argv;
             for (auto& value : storage) argv.push_back(value.data());
             argv.push_back(nullptr);
@@ -44,6 +51,52 @@ struct Fixture {
         std::ifstream input(output);
         std::string text{std::istreambuf_iterator<char>(input), {}};
         return {WIFEXITED(status) ? WEXITSTATUS(status) : 128, text};
+    }
+
+    // Runs pacmkr on a pseudo-terminal, answering each expected prompt in turn.
+    // Fails rather than hanging if a prompt never appears or nobody is asked.
+    std::pair<int, std::string> interact(const std::vector<std::string>& arguments,
+        const std::vector<std::pair<std::string, std::string>>& replies) const {
+        std::vector<std::string> storage{PACMKR_TEST_EXECUTABLE, "--config", config.string()};
+        storage.insert(storage.end(), arguments.begin(), arguments.end());
+        int terminal = -1;
+        const pid_t child = forkpty(&terminal, nullptr, nullptr, nullptr);
+        assert(child >= 0);
+        if (child == 0) {
+            std::vector<char*> argv;
+            for (auto& value : storage) argv.push_back(value.data());
+            argv.push_back(nullptr);
+            execv(PACMKR_TEST_EXECUTABLE, argv.data());
+            _exit(126);
+        }
+        std::string transcript;
+        std::size_t reply = 0, searched = 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (;;) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                kill(child, SIGKILL);
+                std::cerr << transcript << "\n[timed out]\n";
+                break;
+            }
+            pollfd waiting{terminal, POLLIN, 0};
+            if (poll(&waiting, 1, 100) <= 0) continue;
+            char buffer[4096];
+            const auto count = read(terminal, buffer, sizeof(buffer));
+            if (count <= 0) break;
+            transcript.append(buffer, static_cast<std::size_t>(count));
+            if (reply >= replies.size()) continue;
+            const auto prompt = transcript.find(replies[reply].first, searched);
+            if (prompt == std::string::npos) continue;
+            searched = prompt + replies[reply].first.size();
+            const auto& answer = replies[reply++].second;
+            assert(write(terminal, answer.data(), answer.size()) == static_cast<ssize_t>(answer.size()));
+        }
+        int status = 0;
+        assert(waitpid(child, &status, 0) == child);
+        close(terminal);
+        if (reply != replies.size()) std::cerr << transcript;
+        assert(reply == replies.size());
+        return {WIFEXITED(status) ? WEXITSTATUS(status) : 128, transcript};
     }
 
     std::set<std::string> lines(const std::vector<std::string>& arguments) const {
@@ -301,6 +354,16 @@ int main() {
     if (replaced.first != 0) std::cerr << replaced.second;
     assert(replaced.first == 0 && fixture.installed("successor") && !fixture.installed("predecessor"));
 
+    // ─── The elevated install receives its targets ───────────────
+    // Exactly the argument shapes the unprivileged parent sends through sudo.
+    assert(fixture.run({"--native-repo-install", "-S", "--noconfirm", "--", "toolchain"}).first == 0);
+    assert(fixture.installed("toolchain") && !fixture.lines({"-Qdq"}).contains("toolchain"));
+    assert(fixture.run({"-R", "--noconfirm", "toolchain"}).first == 0);
+    assert(fixture.run({"--native-repo-install", "-S", "--asdeps", "--noconfirm", "--", "toolchain"}).first == 0);
+    assert(fixture.lines({"-Qdq"}).contains("toolchain"));
+    assert(fixture.run({"-R", "--noconfirm", "toolchain"}).first == 0);
+    assert(fixture.run({"--native-repo-install", "-S", "--noconfirm"}).first != 0);
+
     // ─── Quiet output is names only, with nothing else on stdout ─
     publish(fixture.archive("successor", "replaces = predecessor\n", "2.0-1"));
     synchronize();
@@ -326,6 +389,49 @@ int main() {
     assert(listed.contains("toolchain") && listed.contains("runtime"));
     for (const auto& name : listed) assert(name.find(' ') == std::string::npos);
 
+    // ─── pacmkr TERM... lists matches and installs the chosen ones ─
+    const std::string choose = "or Enter to cancel: ", proceed = "Proceed with transaction? [Y/n] ";
+    // Without a terminal the numbered list is printed and nothing is asked.
+    const auto listing = fixture.run({"compiler"}, false);
+    assert(listing.first == 0 && listing.second.find(choose) == std::string::npos);
+    const auto best = listing.second.find("  1 fixture/compiler 1.0-1");
+    const auto other = listing.second.find("  2 fixture/compiler-library 1.0-1");
+    assert(best != std::string::npos && other != std::string::npos && other < best);
+    assert(!fixture.installed("compiler"));
+    // -Ss never prompts, even on a terminal.
+    const auto searched = fixture.interact({"-Ss", "compiler"}, {});
+    assert(searched.first == 0 && searched.second.find("elect") == std::string::npos);
+    // Invalid input asks again; Enter cancels.
+    const auto cancelled = fixture.interact({"compiler"}, {{choose, "9\n"}, {choose, "\n"}});
+    assert(cancelled.first == 0 && cancelled.second.find("Enter numbers from 1 to 2.") != std::string::npos);
+    assert(!fixture.installed("compiler"));
+    const auto chosen = fixture.interact({"compiler"}, {{choose, "1-2\n"}, {proceed, "\n"}});
+    if (chosen.first != 0) std::cerr << chosen.second;
+    assert(chosen.first == 0);
+    assert(fixture.lines({"-Qeq"}).contains("compiler"));
+    assert(fixture.lines({"-Qeq"}).contains("compiler-library"));
+    assert(fixture.interact({"compiler"}, {{choose, "\n"}}).second.find(
+        "fixture/compiler 1.0-1 [installed]") != std::string::npos);
+    assert(fixture.run({"-R", "--noconfirm", "compiler", "compiler-library"}).first == 0);
+
+    // A chosen repository wins over repository priority.
+    const auto second = base / "second-repository";
+    fs::create_directories(second);
+    const auto newer = fixture.archive("toolchain", {}, "9.0-1");
+    fs::copy_file(newer, second / newer.filename());
+    assert(std::system(("repo-add '" + (second / "other.db.tar.gz").string() + "' '" +
+        (second / newer.filename()).string() + "' >/dev/null 2>&1").c_str()) == 0);
+    fs::copy_file(second / "other.db.tar.gz", base / "db/sync/other.db");
+    std::ofstream(fixture.config, std::ios::app) << "[other]\nServer = file://" << second.string() << "\n";
+    assert(fixture.run({"-S", "--noconfirm", "other/toolchain"}).first == 0);
+    assert(fixture.lines({"-Q", "toolchain"}).contains("toolchain 9.0-1"));
+    assert(fixture.run({"-S", "--noconfirm", "toolchain"}).first == 0);
+    assert(fixture.lines({"-Q", "toolchain"}).contains("toolchain 1.0-1"));
+    const auto unknown = fixture.run({"-S", "--noconfirm", "nowhere/toolchain"});
+    assert(unknown.first != 0 && unknown.second.find(
+        "repository package not found: nowhere/toolchain") != std::string::npos);
+    assert(fixture.run({"-R", "--noconfirm", "toolchain"}).first == 0);
+
     // ─── -Syu plans against what the refresh will install ────────
     // "migrated" moved from the AUR into a repository since the last sync.
     assert(fixture.run({"-U", "--noconfirm", "--", fixture.archive("migrated", {}, "0.9-1").string()}).first == 0);
@@ -342,6 +448,17 @@ int main() {
     assert(refreshed.first == 0);
     assert(refreshed.second.find("AUR packages are already current") != std::string::npos);
     assert(fixture.lines({"-Q", "migrated"}).contains("migrated 1.0-1"));
+
+    // ─── A bare invocation upgrades; a mistyped option does not ──
+    const auto previewed = fixture.run({"--dry-run"});
+    assert(previewed.first == 0 && previewed.second.find("No changes were made") != std::string::npos);
+    const auto bare = fixture.run({"--noconfirm"});
+    if (bare.first != 0) std::cerr << bare.second;
+    assert(bare.first == 0 && bare.second.find("Refreshing a private copy") != std::string::npos);
+    assert(bare.second.find("System upgrade complete") != std::string::npos);
+    const auto mistyped = fixture.run({"--noconfrim"});
+    assert(mistyped.second.find("Usage:") != std::string::npos);
+    assert(mistyped.second.find("Refreshing") == std::string::npos);
 
     fs::remove_all(base);
     std::cout << "package policy checks passed\n";

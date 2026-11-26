@@ -100,10 +100,17 @@ that prefix is on `$fpath` (zsh) or that
 
 ```bash
 # Refresh databases and upgrade repository + AUR packages
-pacmkr -Syu
+pacmkr          # same as pacmkr -Syu
 
-# Search official repositories and the AUR
+# Search, then choose what to install from a numbered list
+pacmkr terminal
+
+# Search official repositories and the AUR without prompting
 pacmkr -Ss terminal
+
+# Pick the source explicitly
+pacmkr -S extra/ripgrep
+pacmkr -S aur/ripgrep-git
 
 # Install a repository package, falling back to the AUR when needed
 pacmkr -S package-name

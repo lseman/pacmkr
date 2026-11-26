@@ -641,12 +641,13 @@ Cli parse(int argc, char* argv[]) {
 
 void print_help() {
     const char* help_text =
-        "Usage: pacmkr [OPTIONS] [-- <EXTRA_ENV>...]\n"
+        "Usage: pacmkr                      Upgrade the system (same as -Syu)\n"
+        "       pacmkr TERM...              Search, then choose packages to install\n"
+        "       pacmkr [OPTIONS] [-- <EXTRA_ENV>...]\n"
         "       pacmkr --build\n"
         "\n"
         "pacmkr is a pacman drop-in replacement with AUR integration.\n"
         "Common pacman-compatible operation forms include Q, R, S, and U.\n"
-        "Running pacmkr with no arguments displays this help message.\n"
         "\n"
         "Pacman Operations:\n"
         "  -D, --database    Database operation (-Da, -Dr, -Ds)\n"

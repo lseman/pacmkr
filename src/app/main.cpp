@@ -163,6 +163,7 @@ deps::ProviderPolicy provider_policy(const cli::Cli& cli) {
     return policy;
 }
 int run_sync_install(const cli::Cli& cli);
+int run_search_menu(cli::Cli cli);
 cli::Cli apply_user_config(cli::Cli cli, const config::UserConfig& cfg);
 
 int reexec_with_sudo(int argc, char* argv[]) {
@@ -537,39 +538,6 @@ int run_sync_read(const std::vector<std::string>& args) {
                             std::cout << "    " << *r.desc;
                         }
                         std::cout << "\n";
-                    }
-                }
-
-                // Interactive picker in TTY mode (text only)
-                bool is_tty = isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0;
-                if (!quiet && !json_mode && is_tty && !results.empty()) {
-                    std::cout << "\n==> Type a number to select, or Enter for first result, Esc to cancel\n";
-
-                    // Simple number-based selection on unified results
-                    std::cout << "\nSelect package [1-" << results.size() << "]: ";
-                    std::string input;
-                    std::getline(std::cin, input);
-
-                    if (!input.empty() && input != "\x1b") {  // Not Esc
-                        try {
-                            const size_t idx = std::stoul(input) - 1;
-                            if (idx < results.size()) {
-                                auto& r = results[idx];
-                                std::cout << "\n==> Selected: " << r.name << "\n";
-                                std::cout << "     Source: " << (r.source == hybrid_search::Source::Repository ? r.origin_db : "aur") << "\n";
-                                std::cout << "     To install: pacmkr -S " << r.name << "\n";
-                            } else {
-                                std::cout << "Invalid selection.\n";
-                            }
-                        } catch (...) {
-                            // Empty or invalid input - select first by default
-                            if (input.empty()) {
-                                std::cout << "\n==> Selected: " << results[0].name << " (default)\n";
-                                std::cout << "     To install: pacmkr -S " << results[0].name << "\n";
-                            } else {
-                                std::cout << "Invalid selection.\n";
-                            }
-                        }
                     }
                 }
             } else {
@@ -1237,13 +1205,23 @@ int run_sync_install(const cli::Cli& cli) {
 
     // Separate packages into repo vs AUR
     std::vector<std::string> repo_pkgs, aur_pkgs;
-    for (auto& pkg : packages) {
-        auto sync_pkg = cli.provider_choices.contains(pkg) ? std::optional<alpm::Package>{} : alpm::get_sync_package(pkg);
+    for (auto& target : packages) {
+        // "aur/name" forces the AUR; "repository/name" selects a repository.
+        const bool from_aur = target.starts_with("aur/");
+        const auto pkg = from_aur ? target.substr(4) : target;
+        auto sync_pkg = from_aur || cli.provider_choices.contains(pkg)
+            ? std::optional<alpm::Package>{} : alpm::get_sync_package(pkg);
         if (sync_pkg) {
             repo_pkgs.push_back(pkg);
+        } else if (!from_aur && pkg.find('/') != std::string::npos) {
+            std::cerr << "error: repository package not found: " << pkg << "\n";
+            return 1;
         } else {
             auto local_pkg = alpm::get_local_package(pkg);
-            if (local_pkg && !cli.force && !cli.provider_choices.contains(pkg)) {
+            // Asking for the AUR build of a repository package is a switch, so
+            // matching versions do not make it current.
+            if (local_pkg && !cli.force && !cli.provider_choices.contains(pkg) &&
+                !(from_aur && alpm::get_sync_package(pkg))) {
                 const auto aur_info = aur::fetch(pkg);
                 if (aur_info.version.empty() ||
                     deps::compare_versions(aur_info.version, local_pkg->version) <= 0) {
@@ -1311,6 +1289,69 @@ int run_sync_install(const cli::Cli& cli) {
     return 0;
 }
 
+/// `pacmkr TERM...`: list matches with the best one nearest the prompt, then
+/// install the chosen ones through the normal sync flow.
+int run_search_menu(cli::Cli cli) {
+    std::string query;
+    for (const auto& term : cli.packages) {
+        if (!query.empty()) query += ' ';
+        query += term;
+    }
+    const auto results = hybrid_search::search(query, cli.limit);
+    if (results.empty()) {
+        std::cerr << "error: no packages match '" << query << "'\n";
+        return 1;
+    }
+    std::map<std::string, std::string> installed;
+    for (auto& [name, version] : alpm::list_local_versions()) installed.emplace(name, version);
+    const auto source = [](const hybrid_search::Result& result) {
+        return result.source == hybrid_search::Source::AUR ? std::string{"aur"} : result.origin_db;
+    };
+    for (auto number = results.size(); number > 0; --number) {
+        const auto& result = results[number - 1];
+        std::cout << std::setw(3) << number << ' ' << source(result) << '/' << result.name
+                  << ' ' << result.version;
+        if (result.source == hybrid_search::Source::AUR) {
+            std::ostringstream popularity;
+            popularity << std::fixed << std::setprecision(2) << result.popularity;
+            std::cout << " (+" << result.numvotes << ' ' << popularity.str() << ')';
+        }
+        if (const auto found = installed.find(result.name); found != installed.end())
+            std::cout << (found->second == result.version ? std::string{" [installed]"}
+                                                          : " [installed: " + found->second + "]");
+        std::cout << '\n';
+        if (result.desc && !result.desc->empty()) std::cout << "      " << *result.desc << '\n';
+    }
+    // Without a terminal there is nobody to choose, so the list is the result.
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
+
+    std::vector<std::size_t> chosen;
+    for (;;) {
+        std::cout << "\nPackages to install (e.g. 1 3 5-7), or Enter to cancel: " << std::flush;
+        std::string answer;
+        if (!std::getline(std::cin, answer)) { std::cout << '\n'; return 0; }
+        if (auto selection = operations::parse_selection(answer, results.size())) {
+            chosen = std::move(*selection);
+            break;
+        }
+        std::cout << "Enter numbers from 1 to " << results.size() << '.';
+    }
+    if (chosen.empty()) return 0;
+
+    cli.packages.clear();
+    std::set<std::string> names;
+    for (const auto number : chosen) {
+        const auto& result = results[number - 1];
+        if (!names.insert(result.name).second) {
+            std::cerr << "error: choose only one source for " << result.name << '\n';
+            return 1;
+        }
+        cli.packages.push_back(source(result) + '/' + result.name);
+    }
+    cli.operation = cli::Cli::Op::Sync;
+    return run_sync_install(cli);
+}
+
 /// Apply user config defaults to CLI args.
 cli::Cli apply_user_config(cli::Cli cli, const config::UserConfig& cfg) {
     if (cli.aur_dir.empty() && cfg.aur_dir.has_value()) {
@@ -1345,6 +1386,21 @@ cli::Cli apply_user_config(cli::Cli cli, const config::UserConfig& cfg) {
 } // anonymous
 
 int main(int argc, char* argv[]) {
+    // A bare `pacmkr` is a system upgrade; expand it so every later check,
+    // including privilege handling, sees an ordinary -Syu.
+    const auto shorthand = operations::classify_shorthand(
+        std::vector<std::string>(argv + std::min(argc, 1), argv + argc));
+    std::vector<std::string> expanded;
+    std::vector<char*> expanded_argv;
+    if (shorthand == operations::Shorthand::Upgrade && argc > 0) {
+        expanded.assign(argv, argv + argc);
+        expanded.insert(expanded.begin() + 1, "-Syu");
+        for (auto& argument : expanded) expanded_argv.push_back(argument.data());
+        expanded_argv.push_back(nullptr);
+        argc = static_cast<int>(expanded.size());
+        argv = expanded_argv.data();
+    }
+
     // Native transaction children never resolve AUR packages or source recipes.
     const bool native_install = argc > 1 && std::string_view(argv[1]) == "--native-repo-install";
     const bool native_upgrade = argc > 1 && std::string_view(argv[1]) == "--native-repo-upgrade";
@@ -1418,11 +1474,15 @@ int main(int argc, char* argv[]) {
             const auto cli = cli::parse(argc, argv);
             if (geteuid() != 0 && alpm::uses_system_root())
                 throw package_error("Native repository transactions require root privileges");
+            // The parent passes install targets after "--".
+            auto targets = cli.packages;
+            targets.insert(targets.end(), cli.extra_env.begin(), cli.extra_env.end());
+            if (native_install && targets.empty()) throw package_error("no installation targets received");
             if (cli.refresh_db) alpm::refresh_databases();
             const int result = native_upgrade
                 ? alpm::system_upgrade(false, cli.noconfirm, cli.ignore, cli.ignoregroup, cli.overwrite)
-                : alpm::install(cli.packages, cli.needed, cli.noconfirm, cli.ignore, cli.ignoregroup, cli.overwrite,
-                    cli.database_remove ? std::set<std::string>(cli.packages.begin(), cli.packages.end())
+                : alpm::install(targets, cli.needed, cli.noconfirm, cli.ignore, cli.ignoregroup, cli.overwrite,
+                    cli.database_remove ? std::set<std::string>(targets.begin(), targets.end())
                                         : std::set<std::string>{});
             alpm::shutdown();
             return result;
@@ -1443,7 +1503,8 @@ int main(int argc, char* argv[]) {
     const bool user_archive_workflow = std::any_of(raw_args.begin(), raw_args.end(), [](const auto& argument) {
         return argument == "--upgrade" || argument.starts_with("-U");
     });
-    if (!user_build_workflow && !user_archive_workflow && geteuid() != 0 && alpm::uses_system_root() &&
+    const bool search_menu = shorthand == operations::Shorthand::Search;
+    if (!search_menu && !user_build_workflow && !user_archive_workflow && geteuid() != 0 && alpm::uses_system_root() &&
         operations::requires_root(raw_args)) {
         alpm::shutdown();
         return reexec_with_sudo(argc, argv);
@@ -1464,6 +1525,22 @@ int main(int argc, char* argv[]) {
             std::cerr << "error: " << e.what() << "\n";
             alpm::shutdown();
             return 1;
+        }
+    }
+
+    // Search terms are never reinterpreted as operations or privilege requests.
+    if (search_menu) {
+        try {
+            const auto menu_cli = apply_user_config(cli::parse(argc, argv), config::UserConfig::load());
+            const int rc = run_search_menu(menu_cli);
+            alpm::shutdown();
+            aur_cache::shutdown();
+            return rc;
+        } catch (const std::exception& e) {
+            std::cerr << "error: " << e.what() << "\n";
+            alpm::shutdown();
+            aur_cache::shutdown();
+            return failure_status(e);
         }
     }
 
