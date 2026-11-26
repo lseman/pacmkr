@@ -511,7 +511,10 @@ static void add_servers_from_file(alpm_db_t* db, const std::string& path,
     }
 }
 
-static Package pkg_from_alpm(alpm_pkg_t* p, const std::string& origin_db = {}) {
+// Listings omit what is costly per package: reverse dependencies need a database
+// scan, and backup entries come from the installed file list.
+static Package pkg_from_alpm(alpm_pkg_t* p, const std::string& origin_db = {},
+                             bool full = true) {
     Package pkg{};
     pkg.name       = alpm_pkg_get_name(p)      ? alpm_pkg_get_name(p)      : "";
     pkg.version    = alpm_pkg_get_version(p)   ? alpm_pkg_get_version(p)   : "";
@@ -539,6 +542,7 @@ static Package pkg_from_alpm(alpm_pkg_t* p, const std::string& origin_db = {}) {
     pkg.conflicts      = deps_to_strings(alpm_pkg_get_conflicts(p));
     pkg.provides       = deps_to_strings(alpm_pkg_get_provides(p));
     pkg.replaces       = deps_to_strings(alpm_pkg_get_replaces(p));
+    if (!full) return pkg;
     pkg.required_by    = owned_list_to_strings(alpm_pkg_compute_requiredby(p));
     pkg.optional_for   = owned_list_to_strings(alpm_pkg_compute_optionalfor(p));
 
@@ -1098,9 +1102,31 @@ std::vector<Package> get_local_packages() {
     std::vector<Package> result;
     for (alpm_list_t* it = alpm_db_get_pkgcache(localdb); it; it = it->next) {
         auto* pkg = static_cast<alpm_pkg_t*>(it->data);
-        if (pkg) result.push_back(pkg_from_alpm(pkg, "local"));
+        if (pkg) result.push_back(pkg_from_alpm(pkg, "local", false));
     }
     return result;
+}
+
+std::vector<std::pair<std::string, std::string>> list_local_versions() {
+    if (!g_handle) throw alpm_error("libalpm not initialized");
+    alpm_db_t* localdb = alpm_get_localdb(g_handle);
+    if (!localdb) throw alpm_error("Failed to get local database");
+    std::vector<std::pair<std::string, std::string>> result;
+    // Name and version come from the database index; no package files are read.
+    for (alpm_list_t* it = alpm_db_get_pkgcache(localdb); it; it = it->next) {
+        auto* pkg = static_cast<alpm_pkg_t*>(it->data);
+        if (pkg) result.emplace_back(alpm_pkg_get_name(pkg), alpm_pkg_get_version(pkg));
+    }
+    return result;
+}
+
+bool is_unrequired(const std::string& name, bool check_optional) {
+    if (!g_handle) throw alpm_error("libalpm not initialized");
+    auto* pkg = alpm_db_get_pkg(alpm_get_localdb(g_handle), name.c_str());
+    if (!pkg) throw alpm_error("installed package not found: " + name);
+    const auto none = [](alpm_list_t* owned) { return owned_list_to_strings(owned).empty(); };
+    return none(alpm_pkg_compute_requiredby(pkg)) &&
+           (!check_optional || none(alpm_pkg_compute_optionalfor(pkg)));
 }
 
 std::vector<Package> get_foreign_packages() {
@@ -1123,7 +1149,7 @@ std::vector<Package> get_foreign_packages() {
                 break;
             }
         }
-        if (!found_in_sync) result.push_back(pkg_from_alpm(pkg, "local"));
+        if (!found_in_sync) result.push_back(pkg_from_alpm(pkg, "local", false));
     }
 
     std::sort(result.begin(), result.end(),
@@ -1565,8 +1591,7 @@ std::vector<Package> get_orphan_packages() {
         auto pkgs = get_local_packages();
         std::vector<Package> orphans;
         for (auto& pkg : pkgs) {
-            if (pkg.reason == Package::Reason::Dependency && pkg.required_by.empty() &&
-                pkg.optional_for.empty())
+            if (pkg.reason == Package::Reason::Dependency && is_unrequired(pkg.name, true))
                 orphans.push_back(pkg);
         }
         return orphans;

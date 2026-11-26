@@ -724,8 +724,11 @@ int run_query_read(const std::vector<std::string>& args,
         if (!has_filter) {
             const auto& targets = parsed_targets;
             if (targets.empty()) {
-                for (const auto& pkg : alpm::get_local_packages())
-                    std::cout << pkg.name << (do_quiet ? "" : " " + pkg.version) << "\n";
+                for (const auto& [name, version] : alpm::list_local_versions()) {
+                    std::cout << name;
+                    if (!do_quiet) std::cout << ' ' << version;
+                    std::cout << '\n';
+                }
             } else {
                 for (const auto& target : targets) {
                     const auto pkg = alpm::get_local_package(target);
@@ -784,9 +787,6 @@ int run_query_read(const std::vector<std::string>& args,
                 for (const auto& pkg : orphans) {
                     std::cout << pkg.name;
                     if (!do_quiet) std::cout << " " << pkg.version;
-                    // Show what originally pulled it in, if known
-                    if (!pkg.required_by.empty() && !do_quiet)
-                        std::cout << "  (was required by: " << pkg.required_by.front() << ")";
                     std::cout << "\n";
                 }
             }
@@ -846,10 +846,10 @@ int run_query_read(const std::vector<std::string>& args,
             // -Qt: packages neither required nor optionally required by another
             // (-Qtt ignores optional dependencies). -d/-e filter by reason.
             for (const auto& p : alpm::get_local_packages()) {
-                if (do_tree && (!p.required_by.empty() ||
-                    (unrequired_level < 2 && !p.optional_for.empty()))) continue;
                 if (do_dependents && p.reason != alpm::Package::Reason::Dependency) continue;
                 if (do_tree && do_explicit && p.reason != alpm::Package::Reason::Explicit) continue;
+                // Last, as it scans the database for each remaining package.
+                if (do_tree && !alpm::is_unrequired(p.name, unrequired_level < 2)) continue;
                 std::cout << p.name << (do_quiet ? "" : " " + p.version) << "\n";
             }
         }

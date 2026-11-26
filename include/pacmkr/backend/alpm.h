@@ -2,6 +2,7 @@
 
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 #include <optional>
 #include <functional>
@@ -86,8 +87,16 @@ void init(const std::string& root = "/", const std::string& db_path = "/var/lib/
 /// Shutdown libalpm. Call at exit.
 void shutdown();
 
-/// Get the local database package list.
+/// All installed packages. required_by, optional_for and backup are left empty
+/// because each is costly per package. Use get_local_package or is_unrequired.
 std::vector<Package> get_local_packages();
+
+/// Name and version of every installed package, without reading its metadata.
+std::vector<std::pair<std::string, std::string>> list_local_versions();
+
+/// pacman's -t test: nothing installed requires the package, nor (with
+/// check_optional) optionally requires it.
+bool is_unrequired(const std::string& name, bool check_optional);
 
 /// Get a specific package from the local database.
 std::optional<Package> get_local_package(const std::string& name);
