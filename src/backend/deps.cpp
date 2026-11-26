@@ -1,6 +1,7 @@
 #include "pacmkr/backend/deps.h"
 #include "pacmkr/backend/aur.h"
 #include "pacmkr/backend/aur_cache.h"
+#include "pacmkr/backend/aur_rpc.h"
 #include "pacmkr/backend/alpm.h"
 #include "pacmkr/backend/dep_graph.h"
 #include "pacmkr/core/error.h"
@@ -15,34 +16,10 @@
 #include <set>
 #include <sstream>
 #include <fstream>
-#include <httplib.h>
+
+#include "pacmkr/core/maintainer_watch.h"
 
 namespace pacmkr::deps {
-
-std::string parse_dep_spec(const std::string& spec) {
-    for (char sep : {'>', '<', '='}) {
-        auto pos = spec.find(sep);
-        if (pos != std::string::npos) return spec.substr(0, pos);
-    }
-    return spec;
-}
-
-namespace {
-
-// These accept a full dependency string (name plus an optional version
-// constraint, e.g. "foo>=1.2"). libalpm's satisfier lookup honors both the
-// constraint and any package that merely `provides` the name, so an
-// out-of-date installed dependency no longer counts as satisfied and virtual
-// dependencies resolve to their real providers.
-bool check_installed(const std::string& dep) {
-    return alpm::local_satisfier(dep).has_value();
-}
-
-bool check_official(const std::string& dep) {
-    return alpm::sync_satisfier(dep).has_value();
-}
-
-} // anonymous
 
 // ─── Public API ──────────────────────────────────────────────────────
 
@@ -64,159 +41,6 @@ int compare_versions(const std::string& a, const std::string& b) {
     return alpm::vercmp(a, b);
 }
 
-DepGraph resolve(const std::vector<std::string>& roots,
-                 bool include_makedeps,
-                 bool include_checkdeps,
-                 bool include_optdeps) {
-    DepGraph graph;
-
-    // Discover + fetch AUR packages in batches (parallel RPC calls).
-    // Each round: collect unknown names → batch-fetch → discover new deps.
-    std::set<std::string> to_fetch(roots.begin(), roots.end());
-    std::map<std::string, aur::AurPackageInfo> resolved;
-    // A dependency named virtually (satisfied only by another package's
-    // `provides`) maps here to the AUR pkgbase that actually supplies it.
-    std::map<std::string, std::string> provider_map;
-    std::set<std::string> unresolved;
-
-    while (!to_fetch.empty()) {
-        // Collect all names to fetch this round
-        std::vector<std::string> batch(to_fetch.begin(), to_fetch.end());
-        to_fetch.clear();
-
-        // Batch-fetch all packages (fetch_batch chunks large request sets).
-        std::vector<aur::AurPackageInfo> infos;
-        try {
-            infos = aur::fetch_batch(batch);
-        } catch (const source_error&) {
-            std::cerr << "warning: AUR batch fetch failed\n";
-            for (auto& pkg : batch) {
-                std::cerr << "warning: '" << pkg << "' not found in AUR\n";
-            }
-            continue;
-        }
-
-        // Process results and discover new dependencies
-        auto process_info = [&](const aur::AurPackageInfo& info) {
-            auto add_new_deps = [&](const std::vector<std::string>& dependencies) {
-                for (const auto& raw : dependencies) {
-                    const auto name = parse_dep_spec(raw);
-                    if (name.empty()) continue;
-                    // Pass the full spec so a version constraint or a
-                    // provides-only match is evaluated correctly.
-                    if (check_installed(raw) || check_official(raw)) continue;
-                    if (resolved.count(name) || to_fetch.count(name)
-                        || provider_map.count(name)) {
-                        continue;
-                    }
-                    to_fetch.insert(name);
-                }
-            };
-            add_new_deps(info.depends);
-            if (include_makedeps) add_new_deps(info.makedepends);
-            if (include_checkdeps) add_new_deps(info.checkdepends);
-            if (include_optdeps) add_new_deps(info.optdepends);
-            resolved[info.name] = info;
-        };
-
-        // Track which requested names an RPC result actually accounted for,
-        // whether by exact name, by pkgbase, or by a `provides` entry.
-        std::set<std::string> accounted;
-        for (auto& info : infos) {
-            try {
-                process_info(info);
-                accounted.insert(info.name);
-                if (!info.pkgname.empty()) accounted.insert(info.pkgname);
-                for (const auto& prov : info.provides) accounted.insert(parse_dep_spec(prov));
-            } catch (const source_error&) {
-                std::cerr << "warning: '" << info.name << "' not found in AUR\n";
-            }
-        }
-
-        // Names with no direct AUR package: try to resolve them through a
-        // provider (RPC `by=provides`) before giving up.
-        for (const auto& name : batch) {
-            if (accounted.count(name) || resolved.count(name)) continue;
-            const auto candidates = aur::providers(name);
-            if (candidates.empty()) {
-                unresolved.insert(name);
-                continue;
-            }
-            const std::string& provider = candidates.front();
-            provider_map[name] = provider;
-            if (!resolved.count(provider)) to_fetch.insert(provider);
-        }
-    }
-
-    if (!unresolved.empty()) {
-        std::ostringstream message;
-        message << "no package or provider found for ";
-        size_t index = 0;
-        for (const auto& name : unresolved) {
-            if (index++ != 0) message << ", ";
-            message << "'" << name << "'";
-        }
-        throw dependency_error(message.str());
-    }
-
-    // Build dependency edges
-    for (auto& [name, info] : resolved) {
-        BuildNode node{name, {}, {}, {}};
-        node.info = info;
-
-        // Collect deps
-        auto add_dep = [&](const std::vector<std::string>& dep_list, DepKind kind) {
-            for (auto& raw : dep_list) {
-                std::string dep_name = parse_dep_spec(raw);
-
-                // Check installed (full spec: honors version constraint + provides)
-                if (check_installed(raw)) {
-                    node.non_aur_deps.push_back({dep_name, kind, DepSource::Installed, std::nullopt});
-                    continue;
-                }
-
-                // Check official repo
-                if (check_official(raw)) {
-                    node.non_aur_deps.push_back({dep_name, kind, DepSource::Official, std::nullopt});
-                    continue;
-                }
-
-                // Must be AUR — resolve a virtual name to its real provider.
-                if (auto it = provider_map.find(dep_name); it != provider_map.end()) {
-                    dep_name = it->second;
-                }
-                node.aur_deps.push_back(dep_name);
-            }
-        };
-
-        add_dep(info.depends, DepKind::Runtime);
-        if (include_makedeps)  add_dep(info.makedepends, DepKind::Make);
-        if (include_checkdeps) add_dep(info.checkdepends, DepKind::Check);
-        if (include_optdeps)   add_dep(info.optdepends, DepKind::Opt);
-
-        graph.nodes[name] = std::move(node);
-    }
-
-    std::map<std::string, std::vector<std::string>> dependency_edges;
-    for (const auto& [name, node] : graph.nodes) dependency_edges[name] = node.aur_deps;
-    const auto schedule = dep_graph::schedule(dependency_edges);
-    graph.build_order = schedule.order;
-
-    // Collect satisfied deps
-    for (auto& [_, node] : graph.nodes) {
-        for (auto& dep : node.non_aur_deps) {
-            if (!std::any_of(graph.satisfied_deps.begin(), graph.satisfied_deps.end(),
-                             [&](const ResolvedDep& d) { return d.name == dep.name; })) {
-                graph.satisfied_deps.push_back(dep);
-            }
-        }
-    }
-
-    for (const auto& stage : schedule.stages)
-        graph.parallel_groups.push_back({stage.packages, stage.level});
-
-    return graph;
-}
 
 namespace {
 
@@ -237,6 +61,27 @@ bool collect_foreign(std::vector<std::string>& names,
     return true;
 }
 
+// Compare each pending update's maintainer with the trusted one and record any
+// package seen for the first time. A changed maintainer is flagged on the
+// update but NOT trusted until commit_maintainers() runs after a good upgrade.
+void annotate_maintainers(const std::map<std::string, std::string>& current,
+                          std::vector<OutOfDatePkg>& updates) {
+    if (current.empty()) return;
+    const auto path = maintainer::default_path();
+    auto store = maintainer::load(path);
+    bool dirty = false;
+    for (const auto& [name, who] : current) {
+        if (store.try_emplace(name, who).second) dirty = true;
+    }
+    for (auto& pkg : updates) {
+        const auto it = current.find(pkg.name);
+        if (it == current.end()) continue;
+        pkg.maintainer = it->second;
+        pkg.previous_maintainer = maintainer::changed_from(store, pkg.name, it->second);
+    }
+    if (dirty) maintainer::save(path, store);
+}
+
 // Given the pre-collected foreign set, work out which packages have an AUR
 // update. Uses the on-disk cache when every name was checked recently;
 // otherwise issues one batch RPC query and records the outcome for next time.
@@ -249,6 +94,12 @@ std::vector<OutOfDatePkg> resolve_out_of_date(
     std::vector<OutOfDatePkg> result;
     if (foreign_names.empty()) return result;
 
+    auto maintainer_of = [](const nlohmann::json& obj) -> std::string {
+        return obj.contains("Maintainer") && obj.at("Maintainer").is_string()
+                   ? obj.at("Maintainer").get<std::string>()
+                   : std::string{maintainer::kOrphan};
+    };
+
     auto description_of = [](const nlohmann::json& obj) -> std::string {
         return obj.contains("Description") && obj.at("Description").is_string()
                    ? obj.at("Description").get<std::string>() : std::string{};
@@ -259,15 +110,17 @@ std::vector<OutOfDatePkg> resolve_out_of_date(
     // known to not be an AUR package (so, no update) rather than a cache miss.
     bool all_known = true;
     std::vector<OutOfDatePkg> cached;
+    std::map<std::string, std::string> cached_maintainers;
     for (const auto& name : foreign_names) {
         if (!aur_cache::checked_recently(name)) all_known = false;
         const auto entry = aur_cache::get(name);
         if (!entry) continue;
         const auto version = entry->value("Version", std::string{});
         if (version.empty()) continue;
+        cached_maintainers[name] = maintainer_of(*entry);
         if (compare_versions(version, installed_versions.at(name)) > 0) {
             cached.push_back({name, installed_versions.at(name), version,
-                              description_of(*entry)});
+                              description_of(*entry), maintainer_of(*entry)});
         }
     }
     if (all_known) {
@@ -275,72 +128,35 @@ std::vector<OutOfDatePkg> resolve_out_of_date(
             std::cout << "==> Checked " << foreign_names.size()
                       << " foreign package(s) using cached AUR metadata\n";
         }
+        annotate_maintainers(cached_maintainers, cached);
         return cached;
     }
 
-    // Batch-fetch AUR info for all foreign packages. The AUR rejects
-    // over-long URLs, so split the request into fixed-size chunks.
-    constexpr size_t kRpcBatchSize = 150;
     if (!quiet) {
         std::cout << "==> Checking " << foreign_names.size()
                   << " foreign package(s) against the AUR..." << std::flush;
     }
 
-    httplib::Client cli("https://aur.archlinux.org");
-    cli.set_connection_timeout(std::chrono::seconds(5));
-    cli.set_read_timeout(std::chrono::seconds(15));
-    cli.set_write_timeout(std::chrono::seconds(5));
-
     std::map<std::string, std::string> aur_versions;
     std::map<std::string, std::string> aur_descs;
-    std::vector<std::string> checked_names;
-    bool had_failure = false;
-
-    for (size_t offset = 0; offset < foreign_names.size(); offset += kRpcBatchSize) {
-        const size_t end = std::min(offset + kRpcBatchSize, foreign_names.size());
-        std::string path = "/rpc?v=5&type=info";
-        for (size_t i = offset; i < end; ++i) {
-            path += "&arg[]=" + detail::url_encode(foreign_names[i]);
-        }
-
-        try {
-            auto res = cli.Get(path);
-            if (!res || res->status != 200) {
-                had_failure = true;
-                continue;
-            }
-            auto data = nlohmann::json::parse(res->body);
-            if (!data.contains("results")) {
-                had_failure = true;
-                continue;
-            }
-            aur_cache::merge_results(data["results"]);
-            for (auto& item : data["results"]) {
-                const std::string name = item.value("Name", "");
-                const std::string version = item.value("Version", "");
-                if (name.empty() || version.empty()) continue;
-                aur_versions[name] = version;
-                if (item.contains("Description") && item.at("Description").is_string()) {
-                    aur_descs[name] = item.at("Description").get<std::string>();
-                }
-            }
-            // Record this batch's names as checked; a later batch's failure
-            // shouldn't erase the progress already made here. One save at
-            // the end (below) avoids serializing the cache per batch.
-            checked_names.insert(checked_names.end(),
-                                  foreign_names.begin() + static_cast<long>(offset),
-                                  foreign_names.begin() + static_cast<long>(end));
-        } catch (...) {
-            had_failure = true;
-        }
+    std::map<std::string, std::string> aur_maintainers;
+    const auto response = aur_rpc::info(foreign_names);
+    aur_cache::apply_info(response);
+    std::set<std::string> failed_names;
+    for (const auto& failure : response.failures)
+        failed_names.insert(failure.names.begin(), failure.names.end());
+    for (const auto& item : response.packages) {
+        const auto name = item.at("Name").get<std::string>();
+        aur_versions[name] = item.at("Version").get<std::string>();
+        aur_maintainers[name] = maintainer_of(item);
+        aur_descs[name] = description_of(item);
     }
     if (!quiet) std::cout << " done\n";
 
-    if (had_failure) {
+    if (!failed_names.empty()) {
         std::cerr << "warning: one or more AUR queries failed; "
                      "results for the affected packages fall back to cached metadata\n";
     }
-    if (!checked_names.empty()) aur_cache::note_checked(checked_names);
 
     for (const auto& name : foreign_names) {
         const auto& installed_ver = installed_versions.at(name);
@@ -357,7 +173,7 @@ std::vector<OutOfDatePkg> resolve_out_of_date(
         }
 
         // No fresh answer for this package — use the cached comparison if we have one.
-        if (had_failure) {
+        if (failed_names.contains(name)) {
             if (const auto entry = aur_cache::get(name)) {
                 const auto version = entry->value("Version", std::string{});
                 if (!version.empty() && compare_versions(version, installed_ver) > 0) {
@@ -368,10 +184,28 @@ std::vector<OutOfDatePkg> resolve_out_of_date(
         }
     }
 
+    // Packages that fell back to cached metadata keep their cached maintainer.
+    for (const auto& pkg : result) {
+        if (aur_maintainers.count(pkg.name)) continue;
+        if (const auto entry = aur_cache::get(pkg.name)) aur_maintainers[pkg.name] = maintainer_of(*entry);
+    }
+    annotate_maintainers(aur_maintainers, result);
     return result;
 }
 
 } // namespace
+
+void commit_maintainers(const std::vector<OutOfDatePkg>& packages) {
+    const auto path = maintainer::default_path();
+    auto store = maintainer::load(path);
+    bool dirty = false;
+    for (const auto& pkg : packages) {
+        if (pkg.maintainer.empty()) continue;
+        auto& slot = store[pkg.name];
+        if (slot != pkg.maintainer) { slot = pkg.maintainer; dirty = true; }
+    }
+    if (dirty) maintainer::save(path, store);
+}
 
 std::future<std::vector<OutOfDatePkg>> detect_out_of_date_async() {
     std::vector<std::string> foreign_names;
@@ -407,6 +241,10 @@ void print_upgrade_plan(const std::vector<OutOfDatePkg>& ootd) {
     for (auto& pkg : ootd) {
         std::cout << "  " << pkg.name << " " << pkg.installed_version
                   << " → " << pkg.aur_version << "\n";
+        if (pkg.previous_maintainer) {
+            std::cout << "      warning: maintainer changed: " << *pkg.previous_maintainer
+                      << " → " << pkg.maintainer << " — review the build files carefully\n";
+        }
         if (!pkg.desc.empty()) {
             auto desc = pkg.desc;
             if (desc.size() > 60) desc = desc.substr(0, 57) + "...";
@@ -417,6 +255,11 @@ void print_upgrade_plan(const std::vector<OutOfDatePkg>& ootd) {
 }
 
 void DepGraph::print_plan(const std::vector<std::string>& roots) const {
+    std::set<std::string> root_packages;
+    for (const auto& root : roots) {
+        const auto selected = targets.find(root);
+        root_packages.insert(selected == targets.end() ? root : selected->second);
+    }
     terminal::success("Dependencies resolved");
     std::cout << "\n";
 
@@ -431,7 +274,7 @@ void DepGraph::print_plan(const std::vector<std::string>& roots) const {
                 for (size_t j = 0; j < group.packages.size(); ++j) {
                     if (j > 0) std::cout << ", ";
                     auto& name = group.packages[j];
-                    bool is_root = std::find(roots.begin(), roots.end(), name) != roots.end();
+                    bool is_root = root_packages.contains(name);
                     std::cout << name;
                     if (is_root) std::cout << " ★";
                 }
@@ -441,7 +284,7 @@ void DepGraph::print_plan(const std::vector<std::string>& roots) const {
             std::cout << "Packages to build (" << build_order.size() << " total):\n";
             for (size_t i = 0; i < build_order.size(); ++i) {
                 auto& name = build_order[i];
-                bool is_root = std::find(roots.begin(), roots.end(), name) != roots.end();
+                bool is_root = root_packages.contains(name);
                 std::cout << "  " << (i + 1) << ". " << name;
                 if (is_root) std::cout << " ★";
                 if (auto it = nodes.find(name); it != nodes.end()) {

@@ -2,20 +2,24 @@
 #include "pacmkr/build/pkgbuild.h"
 #include "pacmkr/core/package.h"
 
+#include <alpm.h>
+#include <alpm_list.h>
 #include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <tuple>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
 
 static fs::path make_archive(const fs::path& base, const fs::path& pkgdir,
-                             const std::string& name, const std::string& version) {
+                             const std::string& name, const std::string& version,
+                             const std::string& arch = "any") {
     fs::create_directories(pkgdir / "usr/share/pacmkr-test");
-    std::ofstream(pkgdir / "usr/share/pacmkr-test/owned") << "native alpm\n";
+    std::ofstream(pkgdir / "usr/share/pacmkr-test" / name) << "native alpm\n";
     std::ofstream info(pkgdir / ".PKGINFO");
     info << "pkgname = " << name << "\n"
             "pkgbase = " << name << "\n"
@@ -24,10 +28,10 @@ static fs::path make_archive(const fs::path& base, const fs::path& pkgdir,
             "builddate = 1\n"
             "packager = pacmkr tests\n"
             "size = 12\n"
-            "arch = any\n";
+         << "arch = " << arch << "\n";
     info.close();
 
-    pacmkr::package::Package archive = pacmkr::package::Package::make(name, version, "any", base);
+    pacmkr::package::Package archive = pacmkr::package::Package::make(name, version, arch, base);
     archive.create_archive(pkgdir);
     return archive.dest;
 }
@@ -43,6 +47,21 @@ int main() {
     fs::create_directories(root);
     fs::create_directories(db);
     fs::create_directories(cache);
+
+    // Capture libalpm's authoritative result for Architecture=auto. The last
+    // entry is the most capable architecture on current x86-64 libalpm builds.
+    std::vector<std::string> physical_architectures;
+    alpm_errno_t reference_error{};
+    auto* reference_handle = alpm_initialize(root.c_str(), db.c_str(), &reference_error);
+    assert(reference_handle);
+    auto* reference_list = alpm_option_get_physical_architectures(reference_handle);
+    for (auto* item = reference_list; item; item = item->next) {
+        if (item->data) physical_architectures.emplace_back(static_cast<char*>(item->data));
+    }
+    alpm_list_free_inner(reference_list, std::free);
+    alpm_list_free(reference_list);
+    alpm_release(reference_handle);
+    assert(!physical_architectures.empty());
 
     // Package metadata must preserve word boundaries while normalizing
     // whitespace to the single-line .PKGINFO representation.
@@ -62,6 +81,7 @@ int main() {
         assert(contents.find("pkgdesc = native optimized package\n") != std::string::npos);
     }
 
+    fs::create_directories(base / "hooks");
     std::ofstream(config)
         << "[options]\n"
         << "RootDir = " << root.string() << "\n"
@@ -69,6 +89,7 @@ int main() {
         << "CacheDir = " << cache.string() << "\n"
         << "LogFile = " << (base / "pacman.log").string() << "\n"
         << "GPGDir = " << (base / "gnupg").string() << "\n"
+        << "HookDir = " << (base / "hooks").string() << "\n"
         << "SigLevel = Never\nLocalFileSigLevel = Never\n";
 
     const fs::path installed_pkg = make_archive(base, base / "package", "pacmkr-alpm-test", "1.0-1");
@@ -76,10 +97,35 @@ int main() {
 
     try {
         pacmkr::alpm::init(root.string(), db.string(), config.string());
+        const auto before_install = pacmkr::alpm::build_environment_snapshot();
         assert(pacmkr::alpm::install_files({installed_pkg.string()}, true) == 0);
+        const auto after_install = pacmkr::alpm::build_environment_snapshot();
+        assert(before_install != after_install);
+        assert(after_install.find("pacmkr-alpm-test\t1.0-1\tany\n") != std::string::npos);
         const auto installed = pacmkr::alpm::get_local_package("pacmkr-alpm-test");
         assert(installed && installed->version == "1.0-1");
-        const auto owner = pacmkr::alpm::find_file_owner("/usr/share/pacmkr-test/owned");
+        {
+            // A prepared root can be inspected without replacing or mutating
+            // the host handle, and absolute Include paths stay inside it.
+            const auto build_root = base / "build-root";
+            fs::create_directories(build_root / "var/lib/pacman");
+            fs::create_directories(build_root / "etc/pacman.d");
+            fs::copy(db / "local", build_root / "var/lib/pacman/local", fs::copy_options::recursive);
+            std::ofstream(build_root / "etc/pacman.conf") << "[options]\nInclude = /etc/pacman.d/root-repositories.conf\n";
+            std::ofstream(build_root / "etc/pacman.d/root-repositories.conf") << "# no sync repositories in this fixture\n";
+            pacmkr::alpm::ReadOnlyDatabase view(build_root.string());
+            assert(view.local_satisfier("pacmkr-alpm-test>=1") == "pacmkr-alpm-test");
+            assert(!view.local_satisfier("pacmkr-alpm-test>=2"));
+            assert(!view.sync_satisfier("pacmkr-alpm-test"));
+            const auto replacement = make_archive(base, base / "replacement", "pacmkr-alpm-test", "2.0-1");
+            pacmkr::alpm::ReadOnlyDatabase seeded(build_root.string(), {replacement.string(), ghost_pkg.string()});
+            assert(seeded.local_satisfier("pacmkr-alpm-test>=2") == "pacmkr-alpm-test");
+            assert(!seeded.local_satisfier("pacmkr-alpm-test<2"));
+            assert(seeded.local_satisfier("pacmkr-alpm-ghost") == "pacmkr-alpm-ghost");
+            assert(!pacmkr::alpm::get_local_package("pacmkr-alpm-ghost"));
+            assert(pacmkr::alpm::build_environment_snapshot() == after_install);
+        }
+        const auto owner = pacmkr::alpm::find_file_owner("/usr/share/pacmkr-test/pacmkr-alpm-test");
         assert(owner && *owner == "pacmkr-alpm-test");
         assert(pacmkr::alpm::missing_dependencies({"pacmkr-alpm-test", "missing>=1"}) ==
                std::vector<std::string>{"missing>=1"});
@@ -88,7 +134,7 @@ int main() {
         const auto from_file = pacmkr::alpm::load_package_file(installed_pkg.string());
         assert(from_file.name == "pacmkr-alpm-test" && from_file.version == "1.0-1");
         assert(std::find(from_file.files.begin(), from_file.files.end(),
-                         "usr/share/pacmkr-test/owned") != from_file.files.end());
+                         "usr/share/pacmkr-test/pacmkr-alpm-test") != from_file.files.end());
         bool load_failed = false;
         try { pacmkr::alpm::load_package_file((base / "absent.pkg.tar").string()); }
         catch (...) { load_failed = true; }
@@ -120,6 +166,14 @@ int main() {
         catch (...) { download_rejected = true; }
         assert(download_rejected);
 
+        // Architecture=auto must accept every architecture that libalpm says
+        // this machine supports (not merely the base uname architecture).
+        const fs::path physical_pkg = make_archive(
+            base, base / "physical-arch", "pacmkr-physical-arch-test", "1.0-1",
+            physical_architectures.back());
+        assert(pacmkr::alpm::install_files({physical_pkg.string()}, true) == 0);
+        assert(pacmkr::alpm::get_local_package("pacmkr-physical-arch-test"));
+
         assert(pacmkr::alpm::set_install_reason({"pacmkr-alpm-test"}, false) == 0);
         assert(pacmkr::alpm::get_local_package("pacmkr-alpm-test")->reason ==
                pacmkr::alpm::Package::Reason::Dependency);
@@ -150,6 +204,7 @@ int main() {
         fs::create_directories(check_db);
         fs::create_directories(check_cache);
         fs::create_directories(check_repo_dir);
+        fs::create_directories(check_base / "hooks");
 
         const std::string repo_name = "checkrepo";
         std::ofstream(check_config)
@@ -159,6 +214,7 @@ int main() {
             << "CacheDir = " << check_cache.string() << "\n"
             << "LogFile = " << (check_base / "pacman.log").string() << "\n"
             << "GPGDir = " << (check_base / "gnupg").string() << "\n"
+            << "HookDir = " << (check_base / "hooks").string() << "\n"
             << "SigLevel = Never\nLocalFileSigLevel = Never\n"
             << "[" << repo_name << "]\n"
             << "Server = file://" << check_repo_dir.string() << "\n";
@@ -174,9 +230,30 @@ int main() {
             (check_repo_dir / new_pkg.filename()).string() + "' >/dev/null 2>&1";
         assert(std::system(repo_add_cmd.c_str()) == 0);
 
+        // Upgrade queries must retain canonical epoch comparison, ignore
+        // current/newer/foreign packages, and honor repository priority.
+        std::vector<std::string> installed_paths{old_pkg.string()};
+        for (const auto& [name, installed_version, available_version] :
+             std::vector<std::tuple<std::string, std::string, std::string>>{
+                 {"current", "2.0-1", "2.0-1"}, {"newer", "3.0-1", "2.0-1"},
+                 {"epoch-newer", "2:1.0-1", "1:99.0-1"}, {"foreign", "1.0-1", ""}}) {
+            installed_paths.push_back(make_archive(check_base, check_base / (name + "-old"), name, installed_version).string());
+            if (!available_version.empty()) {
+                const auto available = make_archive(check_base, check_base / (name + "-new"), name, available_version);
+                const auto add = "repo-add '" + (check_repo_dir / (repo_name + ".db.tar.gz")).string() +
+                    "' '" + available.string() + "' >/dev/null 2>&1";
+                assert(std::system(add.c_str()) == 0);
+            }
+        }
+        const auto lower_priority = make_archive(check_base, check_base / "lower-priority", "checkpkg", "3.0-1");
+        const auto add_lower = "repo-add '" + (check_repo_dir / "lower.db.tar.gz").string() +
+            "' '" + lower_priority.string() + "' >/dev/null 2>&1";
+        assert(std::system(add_lower.c_str()) == 0);
+        std::ofstream(check_config, std::ios::app) << "[lower]\nServer = file://" << check_repo_dir.string() << "\n";
+
         try {
             pacmkr::alpm::init(check_root.string(), check_db.string(), check_config.string());
-            assert(pacmkr::alpm::install_files({old_pkg.string()}, true) == 0);
+            assert(pacmkr::alpm::install_files(installed_paths, true) == 0);
 
             // No sync has happened yet, so there is nothing cached to
             // compare against — the check still completes cleanly.

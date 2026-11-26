@@ -7,6 +7,27 @@
 
 namespace pacmkr::dep_graph {
 
+Schedule schedule_grouped(const std::map<std::string, std::vector<std::string>>& dependencies,
+                          const std::map<std::string, std::string>& groups) {
+    const auto group = [&](const std::string& name) -> const std::string& {
+        const auto found = groups.find(name);
+        return found == groups.end() ? name : found->second;
+    };
+    std::map<std::string, std::vector<std::string>> collapsed;
+    for (const auto& [name, edges] : dependencies) {
+        auto& output = collapsed[group(name)];
+        for (const auto& dependency : edges)
+            if (dependencies.contains(dependency) && group(name) != group(dependency))
+                output.push_back(group(dependency));
+    }
+    for (auto& [name, edges] : collapsed) {
+        (void)name;
+        std::ranges::sort(edges);
+        edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+    }
+    return schedule(collapsed);
+}
+
 Schedule schedule(const std::map<std::string, std::vector<std::string>>& dependencies) {
     std::map<std::string, int> in_degree;
     std::map<std::string, std::vector<std::string>> dependents;

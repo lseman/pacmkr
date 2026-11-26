@@ -6,6 +6,7 @@
 #include <map>
 #include <filesystem>
 #include <json.hpp>
+#include "pacmkr/backend/aur_rpc.h"
 
 namespace pacmkr::aur_cache {
 
@@ -15,8 +16,13 @@ enum class SortOrder { Votes, Updated, Popular };
 /// Initialize cache: load from disk or fetch fresh data.
 void init(bool force_refresh = false);
 
-/// Shutdown: nothing to do, cache is in-memory.
+/// Release in-memory cache state. Persisted entries can be reloaded with init.
 void shutdown();
+
+/// Merge validated successful info batches and their check times in one save.
+/// Failed names retain their previous metadata and timestamps. Successful
+/// negative answers remove obsolete metadata.
+void apply_info(const aur_rpc::InfoResult& result);
 
 /// Get all cached AUR package names (for iteration).
 std::vector<std::string> get_all_names();
@@ -24,15 +30,18 @@ std::vector<std::string> get_all_names();
 /// Get a single cached AUR package by name (fast lookup).
 std::optional<nlohmann::json> get(const std::string& name);
 
-/// Search cached AUR packages by query (name or description).
+/// Search names and descriptions, discovering remote candidates on demand.
+/// Successful token searches are cached for three hours. Network failures
+/// retain cached results; uncached typo-only description matches may be absent.
 struct SearchResult {
     std::string name;
+    std::string version;
     std::string pkgname;
     std::string desc;
     unsigned int numvotes;
     double popularity{0.0};             // AUR v5 Popularity score
     unsigned long long outofdate_ts{};  // For --sortby=updated
-    double relevance_score{0.0};        // Fuzzy search relevance score
+    double relevance_score{0.0};        // BM25 search relevance score
 };
 std::vector<SearchResult> search(const std::string& query, unsigned int limit = 10, SortOrder order = SortOrder::Votes);
 

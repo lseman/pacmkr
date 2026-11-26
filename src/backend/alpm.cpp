@@ -1,6 +1,8 @@
 #include "pacmkr/backend/alpm.h"
 #include "pacmkr/core/error.h"
+#include "pacmkr/core/process.h"
 #include "pacmkr/core/pacman_config.h"
+#include "pacmkr/core/root_config.h"
 #include "pacmkr/app/terminal.h"
 
 #include <alpm.h>
@@ -114,12 +116,19 @@ static void progress_callback(void*, alpm_progress_t event, const char* pkg,
         case ALPM_PROGRESS_LOAD_START:      phase = "Loading packages"; break;
         case ALPM_PROGRESS_CONFLICTS_START: phase = "Checking conflicts"; break;
         case ALPM_PROGRESS_DISKSPACE_START: phase = "Checking disk space"; break;
+        case ALPM_PROGRESS_ADD_START:       phase = "Installing"; break;
+        case ALPM_PROGRESS_UPGRADE_START:   phase = "Upgrading"; break;
+        case ALPM_PROGRESS_DOWNGRADE_START: phase = "Downgrading"; break;
+        case ALPM_PROGRESS_REINSTALL_START: phase = "Reinstalling"; break;
+        case ALPM_PROGRESS_REMOVE_START:    phase = "Removing"; break;
         default: break;
     }
     std::string label = phase ? phase : (pkg && *pkg ? pkg : "Transaction");
+    if (pkg && *pkg && event <= ALPM_PROGRESS_REMOVE_START)
+        label += " " + std::string(pkg);
 
     const bool same_bar = (event == current_event && label == current_label);
-    if (same_bar && current_done) return;  // ignore trailing 100% ticks
+    if (same_bar && current_done && percent >= 100) return;
     if (!same_bar) {
         current_event = event;
         current_label = label;
@@ -131,6 +140,40 @@ static void progress_callback(void*, alpm_progress_t event, const char* pkg,
     terminal::progress(label, percent, current, total, done);
 }
 
+static void event_callback(void*, alpm_event_t* event) {
+    if (!event) return;
+    // libalpm also passes pointers to concrete event structs, including its
+    // small, four-byte-aligned "any" event. Do not dereference the union
+    // pointer: it has stronger alignment and may exceed the payload's size.
+    const auto read = [event]<typename T>() {
+        T payload{};
+        std::memcpy(&payload, static_cast<const void*>(event), sizeof(payload));
+        return payload;
+    };
+    switch (read.template operator()<alpm_event_type_t>()) {
+        case ALPM_EVENT_PKG_RETRIEVE_START: {
+            const auto payload = read.template operator()<alpm_event_pkg_retrieve_t>();
+            terminal::section("Downloading " + std::to_string(payload.num) +
+                              " package(s) (" + terminal::format_bytes(
+                                  static_cast<std::uint64_t>(std::max<off_t>(0, payload.total_size))) + ")");
+            break;
+        }
+        case ALPM_EVENT_HOOK_RUN_START: {
+            const auto payload = read.template operator()<alpm_event_hook_run_t>();
+            terminal::step(payload.position, payload.total,
+                           payload.desc ? payload.desc :
+                           payload.name ? payload.name : "Running transaction hook");
+            break;
+        }
+        case ALPM_EVENT_SCRIPTLET_INFO: {
+            const auto payload = read.template operator()<alpm_event_scriptlet_info_t>();
+            if (payload.line) terminal::output(payload.line);
+            break;
+        }
+        default: break;
+    }
+}
+
 /// Base name for grouping: strip .sig suffix so "foo.db.sig" → "foo.db".
 static std::string group_key(const std::string& filename) {
     auto key = filename;
@@ -139,19 +182,27 @@ static std::string group_key(const std::string& filename) {
     return key;
 }
 
-/// Track a group of downloads that should share one progress bar.
+/// Track a group of downloads that should share one progress bar
+/// (a file and its detached signature, for instance).
 struct DownloadGroup {
     std::string display_name;       // e.g. "core" or "cachyos-extra-v3"
-    size_t total = 0;               // combined total bytes for all files in group
-    size_t downloaded = 0;          // combined downloaded bytes
+    struct Bytes { unsigned long long downloaded = 0, total = 0; };
+    std::unordered_map<std::string, Bytes> files;  // raw filename -> bytes so far
     int completed_files = 0;        // how many files have finished
     int started_files = 0;          // how many files have been seen (ALPM_DOWNLOAD_INIT)
-    std::string status;             // final status text: "up to date", "downloaded", etc.
+    bool failed = false;            // a non-signature file failed
+    bool fresh = false;             // at least one file was actually fetched
+    bool unsigned_repo = false;     // a detached signature was unavailable
+
+    Bytes sum() const {
+        Bytes s;
+        for (const auto& [_, f] : files) { s.downloaded += f.downloaded; s.total += f.total; }
+        return s;
+    }
 };
 
 /// Groups keyed by base filename. Lives across callback invocations.
 static std::unordered_map<std::string, DownloadGroup> download_groups;
-static std::string current_group_key;  // the group currently being shown
 
 static void download_callback(void*, const char* filename,
                               alpm_download_event_type_t event, void* data) {
@@ -167,6 +218,8 @@ static void download_callback(void*, const char* filename,
     } else if (is_signature && raw.size() >= 8 &&
                raw.compare(raw.size() - 8, 8, ".db.sig") == 0) {
         display = raw.substr(0, raw.size() - 8);
+    } else if (is_signature) {
+        display = key;
     }
 
     switch (event) {
@@ -175,27 +228,19 @@ static void download_callback(void*, const char* filename,
             if (grp.started_files == 0)
                 grp.display_name = display;
             grp.started_files++;
-            current_group_key = key;
+            grp.files[raw];
             break;
         }
         case ALPM_DOWNLOAD_PROGRESS: {
             const auto* progress = static_cast<alpm_download_event_progress_t*>(data);
             if (progress && progress->total > 0) {
-                auto it = download_groups.find(key);
-                if (it != download_groups.end()) {
-                    // Accumulate total and downloaded across all files in group
-                    it->second.total += static_cast<size_t>(progress->total);
-                    it->second.downloaded += static_cast<size_t>(progress->downloaded);
-                }
-                const auto& grp = download_groups[key];
-                if (grp.total > 0) {
-                    const auto percent = static_cast<int>(100 * grp.downloaded / grp.total);
-                    terminal::progress(grp.display_name, percent);
-                } else {
-                    // Single-file fallback
-                    const auto percent = static_cast<int>(100 * progress->downloaded / progress->total);
-                    terminal::progress(display, percent);
-                }
+                auto& grp = download_groups[key];
+                if (grp.display_name.empty()) grp.display_name = display;
+                auto& file = grp.files[raw];
+                file.downloaded = static_cast<unsigned long long>(progress->downloaded);
+                file.total = static_cast<unsigned long long>(progress->total);
+                const auto sum = grp.sum();
+                terminal::transfer(grp.display_name, sum.downloaded, sum.total);
             }
             break;
         }
@@ -209,23 +254,26 @@ static void download_callback(void*, const char* filename,
 
             auto& grp = download_groups[key];
             grp.completed_files++;
-
-            if (failed && is_signature) {
-                // Unsigned repo: mark this file done, but don't block the group.
-                grp.status = "no signature";
-            } else if (failed) {
-                grp.status = "failed";
-            } else if (current) {
-                grp.status = "up to date";
-            } else {
-                grp.status = "downloaded";
+            if (completed && completed->total > 0) {
+                auto& file = grp.files[raw];
+                file.total = static_cast<unsigned long long>(completed->total);
+                file.downloaded = file.total;
             }
 
-            // When all files in the group are done, show final status.
+            if (failed && is_signature) grp.unsigned_repo = true;  // never blocks the group
+            else if (failed) grp.failed = true;
+            else if (!current) grp.fresh = true;
+
+            // When all files in the group are done, show the final line.
             if (grp.completed_files >= grp.started_files) {
-                terminal::progress(grp.display_name, 100, 0, 0, true, grp.status);
+                const auto sum = grp.sum();
+                // Fresh data: let the bar summarize size and speed.
+                const std::string status = grp.failed ? "failed"
+                    : grp.fresh ? ""
+                    : grp.unsigned_repo ? "no signature" : "up to date";
+                terminal::transfer(grp.display_name.empty() ? display : grp.display_name,
+                                   sum.downloaded, sum.total, true, status);
                 download_groups.erase(key);
-                current_group_key.clear();
             }
             break;
         }
@@ -280,6 +328,7 @@ static int commit_transaction() {
         throw alpm_error(last_error("cannot commit transaction"));
     }
     alpm_list_free(data);
+    terminal::success("Transaction complete");
     return 0;
 }
 
@@ -474,6 +523,8 @@ static void log_callback(void* ctx, alpm_loglevel_t level, const char* fmt, va_l
 
     if (g_log_cb) {
         g_log_cb(static_cast<int>(level), message.c_str());
+    } else if ((level & ALPM_LOG_ERROR) && !message.empty()) {
+        terminal::error(message);
     } else if ((level & ALPM_LOG_WARNING) && !message.empty()) {
         emit_warning_once(message);
     }
@@ -508,47 +559,6 @@ bool uses_system_root() {
     return root && std::string(root) == "/";
 }
 
-/// Detect which x86_64 microarchitectures the CPU supports by reading
-/// /proc/cpuinfo and checking for the instruction-set flags that define
-/// each level (v2, v3, v4).  Returns them in **descending** priority order
-/// so libalpm tries the most specific architecture first — avoiding
-/// redundant retries when a repo only serves a microarch variant.
-static std::vector<std::string> detect_cpu_microarchitectures() {
-    std::vector<std::string> result;
-    std::ifstream cpuinfo("/proc/cpuinfo");
-    if (!cpuinfo.is_open()) return result;
-
-    std::string line, flags_str;
-    while (std::getline(cpuinfo, line)) {
-        if (line.rfind("flags", 0) == 0) {
-            auto eq = line.find(':');
-            if (eq != std::string::npos)
-                flags_str += ' ' + trim(line.substr(eq + 1));
-        }
-    }
-
-    auto has_flag = [&](const std::string& flag) {
-        return flags_str.find(' ' + flag + ' ') != std::string::npos;
-    };
-
-    // x86_64_v2: sse2, cx16, rdtscp
-    bool v2 = has_flag("sse2") && has_flag("cx16") && has_flag("rdtscp");
-    // x86_64_v3: bmi1/bmi2, lzcnt, movbe, f16c, fma, adx
-    bool v3 = v2 && has_flag("bmi1") && has_flag("bmi2") &&
-              has_flag("lzcnt") && has_flag("movbe") &&
-              has_flag("f16c") && has_flag("fma") && has_flag("adx");
-    // x86_64_v4: avx512f + subset of v3
-    bool v4 = v3 && has_flag("avx512f") && has_flag("avx512bw") &&
-              has_flag("avx512cd") && has_flag("avx512dq") &&
-              has_flag("avx512vl");
-
-    // Return descending so the most specific is tried first.
-    if (v4) result.push_back("x86_64_v4");
-    if (v3) result.push_back("x86_64_v3");
-    if (v2) result.push_back("x86_64_v2");
-    return result;
-}
-
 void init(const std::string& root, const std::string& db_path, const std::string& requested_config) {
     if (g_handle) return;
     const std::string config_path = requested_config.empty()
@@ -565,8 +575,10 @@ void init(const std::string& root, const std::string& db_path, const std::string
     alpm_option_set_logcb(g_handle, log_callback, nullptr);
     alpm_option_set_questioncb(g_handle, question_callback, nullptr);
     alpm_option_set_progresscb(g_handle, progress_callback, nullptr);
+    alpm_option_set_eventcb(g_handle, event_callback, nullptr);
     alpm_option_set_dlcb(g_handle, download_callback, nullptr);
     for (const auto& path : options.cache_dirs) alpm_option_add_cachedir(g_handle, path.c_str());
+    alpm_option_set_hookdirs(g_handle, nullptr);
     for (const auto& path : options.hook_dirs) alpm_option_add_hookdir(g_handle, path.c_str());
     alpm_option_set_gpgdir(g_handle, options.gpg_dir.c_str());
     alpm_option_set_logfile(g_handle, options.log_file.c_str());
@@ -606,10 +618,17 @@ void init(const std::string& root, const std::string& db_path, const std::string
     const auto normalized_arch = trim_check(arch_value);
     if (normalized_arch.empty() || normalized_arch == "auto" ||
         normalized_arch.find("auto") != std::string::npos) {
-        for (auto* item = alpm_option_get_architectures(g_handle);
+        // A new handle has no configured package architectures yet. Ask
+        // libalpm for the architectures supported by this machine, including
+        // x86-64 microarchitecture levels, just as pacman does for "auto".
+        // alpm_option_get_physical_architectures() returns a caller-owned list.
+        auto* physical_architectures = alpm_option_get_physical_architectures(g_handle);
+        for (auto* item = physical_architectures;
              item; item = item->next) {
             if (item->data) architectures.emplace_back(static_cast<char*>(item->data));
         }
+        alpm_list_free_inner(physical_architectures, std::free);
+        alpm_list_free(physical_architectures);
         if (architectures.empty()) architectures.push_back(detected_arch);
     } else {
         std::istringstream values(normalized_arch);
@@ -620,30 +639,12 @@ void init(const std::string& root, const std::string& db_path, const std::string
     }
 
     // The $arch variable in mirror URLs is the base machine architecture, never
-    // a microarchitecture level.  pacman substitutes it with the first configured
-    // architecture (uname's machine when Architecture = auto); CachyOS mirrorlists
-    // append the level as literal text ("$arch_v3") and Arch mirrors use
-    // "$repo/os/$arch", so substituting "x86_64_v3" here yields "x86_64_v3_v3" and
-    // ".../os/x86_64_v3" respectively — both 404.  Capture it before the
-    // microarchitecture entries are prepended below.
+    // a microarchitecture level. libalpm returns that base architecture first
+    // for Architecture=auto; CachyOS mirrorlists append the level as literal
+    // text ("$arch_v3") and Arch mirrors use "$repo/os/$arch".
     const std::string url_architecture =
         architectures.empty() ? detected_arch : architectures.front();
 
-    // When the configured architecture is x86_64 (or auto resolved to it),
-    // also register any supported microarchitectures so libalpm can match
-    // packages built for CachyOS v3/v4, Archcraft, etc.
-    // Prepend in reverse order so the final list is descending-priority:
-    // [v4, v3, v2, x86_64].  libalpm tries architectures sequentially per
-    // package lookup — highest first avoids redundant retries on repos that
-    // only serve a microarch variant.
-    if (!architectures.empty() && architectures.front() == "x86_64") {
-        auto detected = detect_cpu_microarchitectures();
-        for (auto it = detected.rbegin(); it != detected.rend(); ++it) {
-            if (std::find(architectures.begin(), architectures.end(), *it)
-                == architectures.end())
-                architectures.insert(architectures.begin(), *it);
-        }
-    }
     for (const auto& architecture : architectures) {
         if (alpm_option_add_architecture(g_handle, architecture.c_str()) < 0)
             throw alpm_error(last_error("cannot set package architecture"));
@@ -676,6 +677,15 @@ void init(const std::string& root, const std::string& db_path, const std::string
     g_config_path = config_path;
     g_repositories = repositories;
     g_registration_architecture = architecture;
+}
+
+void reload() {
+    if (!g_handle) throw alpm_error("libalpm not initialized");
+    const std::string root = alpm_option_get_root(g_handle);
+    const std::string database = alpm_option_get_dbpath(g_handle);
+    const auto configuration = g_config_path;
+    shutdown();
+    init(root, database, configuration);
 }
 
 void shutdown() {
@@ -1001,6 +1011,43 @@ std::vector<std::string> get_sync_db_names() {
     return result;
 }
 
+std::vector<SearchPackage> get_sync_search_packages() {
+    if (!g_handle) throw alpm_error("libalpm not initialized");
+    std::vector<SearchPackage> result;
+    for (auto* it = alpm_get_syncdbs(g_handle); it; it = it->next) {
+        auto* db = static_cast<alpm_db_t*>(it->data);
+        if (!db) continue;
+        const auto* repository = alpm_db_get_name(db);
+        for (auto* entry = alpm_db_get_pkgcache(db); entry; entry = entry->next) {
+            auto* pkg = static_cast<alpm_pkg_t*>(entry->data);
+            if (!pkg) continue;
+            const auto* name = alpm_pkg_get_name(pkg);
+            const auto* version = alpm_pkg_get_version(pkg);
+            const auto* description = alpm_pkg_get_desc(pkg);
+            result.push_back({name ? name : "", version ? version : "",
+                              description ? description : "", repository ? repository : ""});
+        }
+    }
+    return result;
+}
+
+std::string build_environment_snapshot() {
+    if (!g_handle) throw alpm_error("libalpm not initialized");
+    std::vector<std::string> packages;
+    for (auto* it = alpm_db_get_pkgcache(alpm_get_localdb(g_handle)); it; it = it->next) {
+        auto* package = static_cast<alpm_pkg_t*>(it->data);
+        const auto* name = alpm_pkg_get_name(package);
+        const auto* version = alpm_pkg_get_version(package);
+        const auto* architecture = alpm_pkg_get_arch(package);
+        packages.push_back(std::string(name ? name : "") + "\t" + (version ? version : "") + "\t" +
+                           (architecture ? architecture : "") + "\n");
+    }
+    std::sort(packages.begin(), packages.end());
+    std::string snapshot = std::string(alpm_option_get_root(g_handle)) + "\n" + alpm_option_get_dbpath(g_handle) + "\n";
+    for (const auto& package : packages) snapshot += package;
+    return snapshot;
+}
+
 std::vector<Package> search_sync(const std::string& query) {
     if (!g_handle) throw alpm_error("libalpm not initialized");
     std::vector<Package> result;
@@ -1135,6 +1182,60 @@ std::optional<std::string> local_satisfier(const std::string& dep_spec) {
     return std::string(alpm_pkg_get_name(satisfier));
 }
 
+struct ReadOnlyDatabase::Impl {
+    std::unique_ptr<alpm_handle_t, decltype(&alpm_release)> handle{nullptr, &alpm_release};
+    std::vector<std::unique_ptr<alpm_pkg_t, decltype(&alpm_pkg_free)>> overlays;
+    std::set<std::string> overlay_names;
+    std::optional<std::string> find(alpm_list_t* base, const std::string& expression, bool include_overlays) const {
+        struct List { alpm_list_t* value{}; ~List() { alpm_list_free(value); } } packages;
+        if (include_overlays)
+            for (const auto& package : overlays) packages.value = alpm_list_add(packages.value, package.get());
+        for (auto* item = base; item; item = item->next) {
+            auto* package = static_cast<alpm_pkg_t*>(item->data);
+            if (!overlay_names.contains(alpm_pkg_get_name(package))) packages.value = alpm_list_add(packages.value, package);
+        }
+        auto* package = alpm_find_satisfier(packages.value, expression.c_str());
+        return package ? std::optional<std::string>(alpm_pkg_get_name(package)) : std::nullopt;
+    }
+};
+ReadOnlyDatabase::ReadOnlyDatabase(const std::string& directory, const std::vector<std::string>& archives) : impl_(std::make_unique<Impl>()) {
+    namespace fs = std::filesystem;
+    const auto root = fs::canonical(directory);
+    const auto configuration = root_config::pacman(root);
+    std::istringstream input(configuration.text);
+    const auto parsed = pacman_config::parse(input);
+    const auto database = root_config::path(root, parsed.options.db_path);
+    if (!fs::is_directory(database / "local")) throw alpm_error("build root has no installed-package database");
+    alpm_errno_t error{};
+    impl_->handle.reset(alpm_initialize(root.c_str(), database.c_str(), &error));
+    if (!impl_->handle) throw alpm_error("cannot read build-root database: " + std::string(alpm_strerror(error)));
+    for (const auto& repository : parsed.repositories)
+        // Prepared, already-populated metadata is read here. Actual chroot
+        // transactions still enforce its configured signature policy.
+        if ((repository_usage(repository.usage) & ALPM_DB_USAGE_INSTALL) &&
+            !alpm_register_syncdb(impl_->handle.get(), repository.name.c_str(), 0))
+            throw alpm_error("cannot read build-root repository: " + repository.name);
+    for (const auto& archive : archives) {
+        alpm_pkg_t* package{};
+        if (alpm_pkg_load(impl_->handle.get(), archive.c_str(), 1, 0, &package) < 0)
+            throw alpm_error("cannot inspect supplied chroot archive: " + archive);
+        impl_->overlays.emplace_back(package, &alpm_pkg_free);
+        if (!impl_->overlay_names.insert(alpm_pkg_get_name(package)).second)
+            throw alpm_error("multiple supplied chroot archives have the same package name");
+    }
+}
+ReadOnlyDatabase::~ReadOnlyDatabase() = default;
+std::optional<std::string> ReadOnlyDatabase::local_satisfier(const std::string& expression) const {
+    return impl_->find(alpm_db_get_pkgcache(alpm_get_localdb(impl_->handle.get())), expression, true);
+}
+std::optional<std::string> ReadOnlyDatabase::sync_satisfier(const std::string& expression) const {
+    for (auto* entry = alpm_get_syncdbs(impl_->handle.get()); entry; entry = entry->next) {
+        const auto package = impl_->find(alpm_db_get_pkgcache(static_cast<alpm_db_t*>(entry->data)), expression, false);
+        if (package) return package;
+    }
+    return std::nullopt;
+}
+
 std::optional<std::string> sync_satisfier(const std::string& dep_spec) {
     if (!g_handle) throw alpm_error("libalpm not initialized");
     for (auto* db_item = alpm_get_syncdbs(g_handle); db_item; db_item = db_item->next) {
@@ -1168,15 +1269,26 @@ bool package_exists(const std::string& name) {
 std::vector<OutOfDatePkg> get_upgrades() {
     if (!g_handle) throw alpm_error("libalpm not initialized");
     std::vector<OutOfDatePkg> result;
-    auto local_pkgs = get_local_packages();
-    for (auto& lpkg : local_pkgs) {
-        auto sync_pkg = get_sync_package(lpkg.name);
-        if (sync_pkg && alpm_pkg_vercmp(lpkg.version.c_str(), sync_pkg->version.c_str()) < 0) {
-            OutOfDatePkg ood{};
-            ood.name         = lpkg.name;
-            ood.installed_version = lpkg.version;
-            ood.repo_version    = sync_pkg->version;
-            result.push_back(std::move(ood));
+    // Upgrade detection needs names and versions, not complete package info.
+    // In particular, avoid computing reverse dependency lists for every local
+    // package and every matching repository package on each CLI invocation.
+    auto* localdb = alpm_get_localdb(g_handle);
+    if (!localdb) throw alpm_error("Failed to get local database");
+    for (auto* item = alpm_db_get_pkgcache(localdb); item; item = item->next) {
+        auto* local = static_cast<alpm_pkg_t*>(item->data);
+        if (!local) continue;
+        const auto* name = alpm_pkg_get_name(local);
+        const auto* version = alpm_pkg_get_version(local);
+        if (!name || !version) continue;
+        for (auto* db = alpm_get_syncdbs(g_handle); db; db = db->next) {
+            auto* remote = alpm_db_get_pkg(static_cast<alpm_db_t*>(db->data), name);
+            if (!remote) continue;
+            const auto* remote_version = alpm_pkg_get_version(remote);
+            if (remote_version && alpm_pkg_vercmp(version, remote_version) < 0)
+                result.push_back({name, version, remote_version});
+            // Repository priority applies even when a later repository has a
+            // newer version than the first one containing this package.
+            break;
         }
     }
     return result;
@@ -1391,6 +1503,16 @@ int install_sync_packages(const std::vector<std::string>& makedeps,
         std::cout << "  - " << pkg << "\n";
     }
 
+    if (geteuid() != 0 && uses_system_root()) {
+        std::vector<std::string> arguments{"--native-repo-install", "-S", "--config",
+                                            std::filesystem::absolute(g_config_path).string()};
+        if (no_confirm) arguments.push_back("--noconfirm");
+        arguments.push_back("--");
+        arguments.insert(arguments.end(), to_install.begin(), to_install.end());
+        const int result = process::privileged_self(std::move(arguments));
+        if (result == 0) reload();
+        return result;
+    }
     return install(to_install, /*needed=*/false, no_confirm);
 }
 

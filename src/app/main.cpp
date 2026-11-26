@@ -1,16 +1,22 @@
 #include "pacmkr/app/cli.h"
 #include "pacmkr/core/config.h"
 #include "pacmkr/backend/aur.h"
+#include "pacmkr/backend/devel.h"
 #include "pacmkr/backend/aur_review.h"
 #include "pacmkr/backend/aur_cache.h"
 #include "pacmkr/backend/alpm.h"
 #include "pacmkr/backend/deps.h"
+#include "pacmkr/backend/dep_graph.h"
 #include "pacmkr/backend/hybrid_search.h"
 #include "pacmkr/core/optimize.h"
 #include "pacmkr/app/operations.h"
 #include "pacmkr/build/pkgbuild.h"
 #include "pacmkr/build/build.h"
+#include "pacmkr/build/scheduler.h"
+#include "pacmkr/build/checkpoint.h"
+#include "pacmkr/build/privileges.h"
 #include "pacmkr/core/error.h"
+#include "pacmkr/core/process.h"
 #include "pacmkr/build/pgp.h"
 #include "pacmkr/backend/remove.h"
 #include "pacmkr/app/terminal.h"
@@ -20,6 +26,7 @@
 #include <iomanip>
 #include <filesystem>
 #include <algorithm>
+#include <map>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -40,6 +47,12 @@ using namespace pacmkr;
 
 namespace {
 
+int failure_status(const std::exception& exception) {
+    const auto* problem = dynamic_cast<const error*>(&exception);
+    const auto status = problem ? problem->exit_code() : 1;
+    return status > 0 && status <= 255 ? status : 1;
+}
+
 std::filesystem::path prepare_aur_package(const std::string& package,
                                           const std::filesystem::path& destination,
                                           const cli::Cli& cli) {
@@ -52,11 +65,80 @@ std::filesystem::path prepare_aur_package(const std::string& package,
     return pkgbuild;
 }
 
+std::vector<std::string> prepare_aur_packages(const std::vector<std::string>& names,
+                                             const std::filesystem::path& destination,
+                                             const cli::Cli& cli) {
+    const auto paths = aur::download_pkgbuilds(names, destination, static_cast<int>(cli.fetch_jobs));
+    std::vector<std::string> directories;
+    for (const auto& path : paths) {
+        auto review = aur_review::inspect(path.parent_path());
+        if (!aur_review::confirm(review, cli.no_review))
+            throw source_error("AUR commit was not approved: " + path.parent_path().filename().string());
+        if (!cli.no_review && !review.already_reviewed()) aur_review::mark_reviewed(review);
+        directories.push_back(path.parent_path().string());
+    }
+    return directories;
+}
+
+/// With --devel, add installed git packages whose upstream moved since they
+/// were built (checked via `git ls-remote`, no clone needed).
+void append_devel_updates(std::vector<deps::OutOfDatePkg>& ootd, const cli::Cli& cli) {
+    if (!cli.devel || cli.nodevel) return;
+    std::vector<std::string> candidates;
+    std::map<std::string, std::string> versions;
+    const auto tracked = devel::tracked_packages();
+    try {
+        for (const auto& pkg : alpm::get_foreign_packages()) {
+            if (!devel::is_git_package(pkg.name) && !tracked.contains(pkg.name)) continue;
+            const bool pending = std::any_of(ootd.begin(), ootd.end(),
+                [&](const deps::OutOfDatePkg& p) { return p.name == pkg.name; });
+            if (pending) continue;
+            candidates.push_back(pkg.name);
+            versions[pkg.name] = pkg.version;
+        }
+    } catch (const std::exception&) {
+        return;
+    }
+    if (candidates.empty()) return;
+    terminal::info("Checking " + std::to_string(candidates.size()) + " git package(s) upstream");
+    for (const auto& name : devel::find_updates(candidates)) {
+        ootd.push_back({name, versions[name], "latest upstream", ""});
+    }
+}
+
 // Forward declarations — functions defined later in this file
 int run_upgrade(const cli::Cli& cli);
 int run_upgrade_dry_run(const cli::Cli& cli);
 int run_local_build(const cli::Cli& cli, const config::Config& config);
 int run_aur_build(cli::Cli cli);
+
+deps::ProviderPolicy provider_policy(const cli::Cli& cli) {
+    deps::ProviderPolicy policy;
+    policy.choices = cli.provider_choices;
+    if (!cli.chroot.empty()) {
+        const auto database = std::make_shared<alpm::ReadOnlyDatabase>((cli.chroot / "root").string(), cli.chroot_packages);
+        policy.installed = [database](const auto& expression) { return database->local_satisfier(expression); };
+        policy.official = [database](const auto& expression) { return database->sync_satisfier(expression); };
+    }
+    if (!cli.noconfirm && !cli.dry_run && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+        policy.select = [](const std::string& requirement, const std::vector<aur::AurPackageInfo>& packages) {
+            std::cout << "Providers for " << requirement << ":\n";
+            for (std::size_t i = 0; i < packages.size(); ++i)
+                std::cout << "  " << i + 1 << ") " << packages[i].name << " " << packages[i].version << "\n";
+            std::cout << "Select provider [1-" << packages.size() << "]: " << std::flush;
+            std::string answer;
+            if (!std::getline(std::cin, answer)) throw dependency_error("provider selection cancelled");
+            std::size_t consumed{};
+            unsigned long selected{};
+            try { selected = std::stoul(answer, &consumed); }
+            catch (const std::exception&) { throw dependency_error("invalid provider selection"); }
+            if (consumed != answer.size() || selected == 0 || selected > packages.size())
+                throw dependency_error("invalid provider selection");
+            return packages[selected - 1].name;
+        };
+    }
+    return policy;
+}
 int run_sync_install(const cli::Cli& cli);
 cli::Cli apply_user_config(cli::Cli cli, const config::UserConfig& cfg);
 
@@ -373,18 +455,21 @@ int run_sync_read(const std::vector<std::string>& args) {
 
     try {
         if (do_search) {
-            std::string query = extract_search_query(args);
+            // Use the shared parser: flags between -Ss and its terms must not
+            // become the query (e.g. the documented -Ss --json terminal).
+            std::vector<std::string> storage{"pacmkr"};
+            storage.insert(storage.end(), args.begin(), args.end());
+            std::vector<char*> arguments;
+            for (auto& argument : storage) arguments.push_back(argument.data());
+            arguments.push_back(nullptr);
+            const auto parsed = cli::parse(static_cast<int>(storage.size()), arguments.data());
+            std::string query = parsed.search.value_or("");
+            for (const auto& term : parsed.packages) {
+                if (!query.empty()) query += ' ';
+                query += term;
+            }
             if (!query.empty()) {
-                unsigned int limit = 10;
-                for (auto& arg : args) {
-                    if (arg.rfind("--limit=", 0) == 0 || arg.rfind("-n", 0) == 0) {
-                        try {
-                            const auto parsed = std::stoul(arg.substr(arg.find('=') + 1));
-                            if (parsed <= std::numeric_limits<unsigned int>::max())
-                                limit = static_cast<unsigned int>(parsed);
-                        } catch (...) {}
-                    }
-                }
+                const auto limit = parsed.limit;
 
                 // Unified hybrid search: rank repo and AUR results together by relevance
                 auto results = hybrid_search::search(query, limit);
@@ -765,6 +850,21 @@ int run_query_read(const std::vector<std::string>& args,
 }
 
 /// Run the aur-aware upgrade flow.
+// A stage contains only independent package bases. Its outputs are installed
+// together before building any stage that depends on them.
+int build_aur_stages(const deps::DepGraph& graph, const std::vector<std::string>& directories,
+                     const cli::Cli& cli, const std::vector<std::string>& build_only_targets = {}) {
+    std::map<std::string, std::string> groups;
+    std::map<std::string, std::vector<std::string>> edges;
+    for (std::size_t i = 0; i < graph.build_order.size(); ++i) {
+        const auto& name = graph.build_order[i];
+        groups[name] = std::filesystem::canonical(directories.at(i)).string();
+        edges[name] = graph.nodes.at(name).aur_deps;
+    }
+    return build::run_build_plan(edges, groups, cli, config::Config::load(),
+                                 static_cast<int>(cli.build_jobs), build_only_targets);
+}
+
 int run_upgrade(const cli::Cli& cli) {
     WorkingDirectoryGuard cwd_guard;
     terminal::title("System upgrade");
@@ -778,6 +878,20 @@ int run_upgrade(const cli::Cli& cli) {
     auto ootd_future = deps::detect_out_of_date_async();
 
     auto upgrade_repositories = [&]() -> int {
+        if (geteuid() != 0 && alpm::uses_system_root()) {
+            auto arguments = operations::repo_upgrade_args(cli.refresh_db, cli.noconfirm);
+            arguments.insert(arguments.begin(), "--native-repo-upgrade");
+            if (!cli.config.empty()) {
+                arguments.push_back("--config");
+                arguments.push_back(std::filesystem::absolute(cli.config).string());
+            }
+            for (const auto& name : cli.ignore) { arguments.push_back("--ignore"); arguments.push_back(name); }
+            for (const auto& name : cli.ignoregroup) { arguments.push_back("--ignoregroup"); arguments.push_back(name); }
+            for (const auto& path : cli.overwrite) { arguments.push_back("--overwrite"); arguments.push_back(path); }
+            const int result = process::privileged_self(std::move(arguments));
+            if (result == 0) alpm::reload();
+            return result;
+        }
         if (cli.refresh_db) alpm::refresh_databases();
         const int rc = alpm::system_upgrade(false, cli.noconfirm,
                                             cli.ignore, cli.ignoregroup, cli.overwrite);
@@ -804,6 +918,8 @@ int run_upgrade(const cli::Cli& cli) {
             ootd.end());
     }
 
+    append_devel_updates(ootd, cli);
+
     if (ootd.empty()) {
         terminal::success("AUR packages are already current");
         if (const int rc = upgrade_repositories(); rc != 0) return rc;
@@ -824,11 +940,13 @@ int run_upgrade(const cli::Cli& cli) {
         cli.aur_dir.empty() ? std::filesystem::path{"aur"} : cli.aur_dir);
 
     try {
-        auto graph = deps::resolve(names, true, true, false);
+        auto graph = deps::resolve(names, true, !cli.nocheck, false, provider_policy(cli));
         graph.print_plan(names);
 
         if (graph.aur_count() == 0) {
-            return upgrade_repositories();
+            const int rc = upgrade_repositories();
+            if (rc == 0) deps::commit_maintainers(ootd);
+            return rc;
         }
 
         std::filesystem::create_directories(aur_dir);
@@ -837,14 +955,11 @@ int run_upgrade(const cli::Cli& cli) {
                   << " AUR package(s) in dependency order\n";
 
         // Collect package directories (download PKGBUILDs on-demand)
-        std::vector<std::string> pkg_dirs;
+        const auto pkg_dirs = prepare_aur_packages(graph.build_order, aur_dir, cli);
         // Collect PGP keys from PKGBUILDs before building
         std::set<std::string> all_pgp_keys;
         for (size_t i = 0; i < graph.build_order.size(); ++i) {
-            auto& build_pkg = graph.build_order[i];
-            terminal::info("Preparing " + build_pkg);
-            const auto pkgbuild_path = prepare_aur_package(build_pkg, aur_dir, cli);
-            const auto pkg_dir = pkgbuild_path.parent_path();
+            const std::filesystem::path pkg_dir = pkg_dirs.at(i);
 
             // Parse PKGBUILD to collect validpgpkeys
             auto pg = pkgbuild::Pkgbuild::parse(pkg_dir / "PKGBUILD");
@@ -852,7 +967,6 @@ int run_upgrade(const cli::Cli& cli) {
                 all_pgp_keys.insert(k);
             }
 
-            pkg_dirs.push_back(pkg_dir.string());
         }
 
         // All trust decisions are complete before the first system mutation.
@@ -868,77 +982,10 @@ int run_upgrade(const cli::Cli& cli) {
             }
         }
 
-        // Use parallel builds if multiple packages and -j flag set
-        int max_jobs = 4;
-        for (auto& f : cli.mflags) {
-            if (f.rfind("-j", 0) == 0 || f == "-j") {
-                try { max_jobs = std::stoi(f.substr(2)); } catch (...) {}
-            }
+        if (const int rc = build_aur_stages(graph, pkg_dirs, cli); rc != 0) return rc;
+        if (!cli.keep_src && cli.clean_after) {
+            for (const auto& directory : pkg_dirs) std::filesystem::remove_all(directory);
         }
-        max_jobs = std::min(max_jobs, static_cast<int>(graph.build_order.size()));
-        if (max_jobs < 1) max_jobs = 1;
-
-        // Enable parallel builds across dependency groups when multiple packages
-        // are queued. Each thread uses its own BuildOrchestrator with isolated
-        // working directories, so there is no shared state conflict.
-        const bool use_parallel = graph.parallel_groups.size() > 1 && max_jobs > 1;
-
-        if (use_parallel) {
-            // Parallel build across dependency groups
-            for (auto& group : graph.parallel_groups) {
-                std::cout << "==> Building stage: ";
-                for (size_t i = 0; i < group.packages.size(); ++i) {
-                    if (i > 0) std::cout << ", ";
-                    std::cout << group.packages[i];
-                }
-                std::cout << "\n";
-
-                std::vector<std::string> group_dirs;
-                for (auto& pkg_name : group.packages) {
-                    auto it = std::find(graph.build_order.begin(), graph.build_order.end(), pkg_name);
-                    if (it != graph.build_order.end()) {
-                        size_t idx = std::distance(graph.build_order.begin(), it);
-                        if (idx < pkg_dirs.size()) {
-                            group_dirs.push_back(pkg_dirs[idx]);
-                        }
-                    }
-                }
-
-                if (!group_dirs.empty()) {
-                    int rc = build::run_parallel_builds(group_dirs, cli,
-                                                         config::Config::load(), max_jobs);
-                    if (rc != 0) {
-                        std::cerr << "error: build failed for stage\n";
-                        return 1;
-                    }
-                }
-            }
-        } else {
-            // Sequential build in dependency order
-            for (size_t i = 0; i < graph.build_order.size(); ++i) {
-                auto& build_pkg = graph.build_order[i];
-                std::filesystem::current_path(pkg_dirs[i]);
-
-                cli::Cli build_cli = cli;
-                // AUR dependencies must be installed before their dependents.
-                build_cli.install = true;
-
-                std::cout << "==> Building " << build_pkg << "\n";
-                int rc = run_local_build(build_cli, config::Config::load());
-                if (rc != 0) {
-                    std::cerr << "error: build failed for " << build_pkg << "\n";
-                    return rc;
-                }
-
-                // Clean up after build (--cleanafter / --keepsrc)
-                if (!cli.keep_src && cli.clean_after) {
-                    auto pkg_dir = aur_dir / build_pkg;
-                    std::filesystem::remove_all(pkg_dir);
-                }
-
-            }
-        }
-        std::cout << "\n";
 
         if (cli.rmdeps) {
             std::cout << "==> Cleaning up built AUR dependencies...\n";
@@ -951,9 +998,10 @@ int run_upgrade(const cli::Cli& cli) {
         }
     } catch (const std::exception& e) {
         std::cerr << "error: AUR build failed: " << e.what() << "\n";
-        return 1;
+        return failure_status(e);
     }
 
+    deps::commit_maintainers(ootd);
     std::cout << "==> Upgrade complete. Repos: 0, AUR: " << aur_count << "\n";
     return 0;
 }
@@ -991,6 +1039,8 @@ int run_upgrade_dry_run(const cli::Cli& cli) {
             ootd.end());
     }
 
+    append_devel_updates(ootd, cli);
+
     if (!ootd.empty()) {
         terminal::section("AUR updates (" + std::to_string(ootd.size()) + ")");
         for (auto& p : ootd) {
@@ -1004,7 +1054,7 @@ int run_upgrade_dry_run(const cli::Cli& cli) {
         for (auto& p : ootd) names.push_back(p.name);
         
         try {
-            auto graph = deps::resolve(names, true, true, false);
+            auto graph = deps::resolve(names, true, !cli.nocheck, false, provider_policy(cli));
             if (!graph.conflicts.empty()) {
                 terminal::warning("Dependency conflicts detected:");
                 for (auto& c : graph.conflicts) {
@@ -1043,6 +1093,8 @@ int run_upgrade_dry_run(const cli::Cli& cli) {
 
 int run_local_build(const cli::Cli& cli, const config::Config& config) {
     WorkingDirectoryGuard cwd_guard;
+    auto build_cli = cli;
+    if (!build_cli.config.empty()) build_cli.config = std::filesystem::absolute(build_cli.config);
     const auto directory = cli.dir.empty()
         ? std::filesystem::current_path()
         : std::filesystem::absolute(cli.dir);
@@ -1055,11 +1107,38 @@ int run_local_build(const cli::Cli& cli, const config::Config& config) {
     }
 
     auto pkgbuild = pkgbuild::Pkgbuild::parse(pkgbuild_path);
-    build::BuildOrchestrator orchestrator{cli, config, std::move(pkgbuild)};
-    return orchestrator.run();
+    if (!build_cli.checkpoint.empty() || !build_cli.chroot.empty()) {
+        build_cli.packagefile = std::filesystem::absolute(pkgbuild_path);
+        const auto name = pkgbuild.pkgbase();
+        return build::run_build_plan({{name, {}}}, {{name, directory.string()}}, build_cli, config, 1,
+            build_cli.install ? std::vector<std::string>{} : std::vector<std::string>{name});
+    }
+    // Keep native transactions in the parent while the build and its entire
+    // compiler/source-download process tree belong to a cancellable worker.
+    if (build_cli.syncdeps) {
+        auto dependencies = pkgbuild.depends;
+        dependencies.insert(dependencies.end(), pkgbuild.makedepends.begin(), pkgbuild.makedepends.end());
+        const auto result = alpm::install_sync_packages(dependencies,
+            build_cli.nocheck ? std::vector<std::string>{} : pkgbuild.checkdepends, build_cli.noconfirm);
+        if (result != 0) return result;
+    }
+    const auto snapshot = build_cli.reuse ? alpm::build_environment_snapshot() : std::string{};
+    auto worker = build_cli;
+    worker.install = false;
+    worker.syncdeps = false;
+    const auto result = build::run_jobs({directory}, 1, [&](const auto&, unsigned int) {
+        build::BuildOrchestrator orchestrator{worker, config, pkgbuild, snapshot};
+        return orchestrator.run();
+    });
+    if (result != 0 || !build_cli.install || build_cli.nobuild || build_cli.noarchive || build_cli.verifysource)
+        return result;
+    const auto archives = build::package_archives(pkgbuild.source_path, build_cli, config);
+    if (archives.empty()) throw package_error("makepkg produced no package archives");
+    return build::install_archives(archives, build_cli);
 }
 
 int run_aur_build(cli::Cli cli) {
+    build::require_unprivileged();
     WorkingDirectoryGuard cwd_guard;
     terminal::title("AUR build");
     std::string pkgname;
@@ -1083,57 +1162,21 @@ int run_aur_build(cli::Cli cli) {
         cli.aur_dir.empty() ? std::filesystem::path{"aur"} : cli.aur_dir);
     std::filesystem::create_directories(aur_dir);
 
-    terminal::info("Preparing " + pkgname);
-    const auto pkgbuild_path = prepare_aur_package(pkgname, aur_dir, cli);
-    const auto pkgdir = pkgbuild_path.parent_path();
-    terminal::success("PKGBUILD ready");
-
-    if (cli.aur_deps) {
+    if (cli.aur_deps || !cli.provider_choices.empty()) {
         try {
-            auto graph = deps::resolve({pkgname}, true, true, false);
+            auto graph = deps::resolve({pkgname}, true, !cli.nocheck, false, provider_policy(cli));
             graph.print_plan({pkgname});
-
-            if (graph.aur_count() > 0) {
-                std::cout << "==> Building " << graph.aur_count()
-                          << " package(s) in dependency order\n";
-
-                std::vector<std::pair<std::string, std::filesystem::path>> build_steps;
-                for (size_t i = 0; i < graph.build_order.size(); ++i) {
-                    auto& build_pkg = graph.build_order[i];
-                    bool is_root = (build_pkg == pkgname);
-                    std::cout << "    " << (i + 1) << ". "
-                              << (is_root ? "\xe2\x98\x85" : "\xe2\x86\xb4")
-                              << " " << build_pkg << "\n";
-
-                    const auto step_pkgbuild = prepare_aur_package(build_pkg, aur_dir, cli);
-                    build_steps.emplace_back(build_pkg, step_pkgbuild.parent_path());
-                }
-
-                // Build only after every package in the graph has been reviewed.
-                for (const auto& [build_pkg, step_dir] : build_steps) {
-                    if (build_pkg != pkgname) {
-                        std::filesystem::current_path(step_dir);
-                        cli::Cli dep_cli = cli;
-                        dep_cli.install = true;
-                        const int rc = run_local_build(dep_cli, config::Config::load());
-                        if (rc != 0) {
-                            std::cerr << "error: failed to build dependency " << build_pkg << "\n";
-                            return rc;
-                        }
-                        std::cout << "\n";
-                    }
-                }
-
-                auto root_pkgdir = aur_dir / pkgname;
-                if (std::filesystem::exists(root_pkgdir)) {
-                    std::filesystem::current_path(root_pkgdir);
-                }
-            }
+            const auto directories = prepare_aur_packages(graph.build_order, aur_dir, cli);
+            return build_aur_stages(graph, directories, cli,
+                cli.install ? std::vector<std::string>{} : std::vector<std::string>{graph.targets.at(pkgname)});
         } catch (const std::exception& e) {
-            std::cerr << "error: dependency resolution failed: " << e.what() << "\n";
-            return 1;
+            std::cerr << "error: AUR build failed: " << e.what() << "\n";
+            return failure_status(e);
         }
     }
+
+    const auto pkgbuild_path = prepare_aur_package(pkgname, aur_dir, cli);
+    const auto pkgdir = pkgbuild_path.parent_path();
 
     if (cli.rmdeps) {
         auto deps_dir = aur_dir / "aur-deps";
@@ -1143,6 +1186,7 @@ int run_aur_build(cli::Cli cli) {
         }
     }
 
+    cli.dir = pkgdir;
     return run_local_build(cli, config::Config::load());
 }
 
@@ -1159,12 +1203,12 @@ int run_sync_install(const cli::Cli& cli) {
     // Separate packages into repo vs AUR
     std::vector<std::string> repo_pkgs, aur_pkgs;
     for (auto& pkg : packages) {
-        auto sync_pkg = alpm::get_sync_package(pkg);
+        auto sync_pkg = cli.provider_choices.contains(pkg) ? std::optional<alpm::Package>{} : alpm::get_sync_package(pkg);
         if (sync_pkg) {
             repo_pkgs.push_back(pkg);
         } else {
             auto local_pkg = alpm::get_local_package(pkg);
-            if (local_pkg) {
+            if (local_pkg && !cli.force && !cli.provider_choices.contains(pkg)) {
                 const auto aur_info = aur::fetch(pkg);
                 if (aur_info.version.empty() ||
                     deps::compare_versions(aur_info.version, local_pkg->version) <= 0) {
@@ -1179,25 +1223,40 @@ int run_sync_install(const cli::Cli& cli) {
     }
 
     // Fetch and review all AUR files before the first system mutation.
-    std::vector<std::filesystem::path> aur_package_dirs;
+    std::vector<std::string> aur_package_dirs;
+    std::optional<deps::DepGraph> aur_graph;
     const auto aur_dir = std::filesystem::absolute(
         cli.aur_dir.empty() ? std::filesystem::path{"aur"} : cli.aur_dir);
     if (!aur_pkgs.empty()) {
+        build::require_unprivileged();
         std::filesystem::create_directories(aur_dir);
-        for (const auto& pkgname : aur_pkgs) {
-            terminal::info("Preparing " + pkgname);
-            const auto pkgbuild_path = prepare_aur_package(pkgname, aur_dir, cli);
-            aur_package_dirs.push_back(pkgbuild_path.parent_path());
-            terminal::success("PKGBUILD ready");
-        }
+        aur_graph = deps::resolve(aur_pkgs, true, !cli.nocheck, false, provider_policy(cli));
+        aur_graph->print_plan(aur_pkgs);
+        aur_package_dirs = prepare_aur_packages(aur_graph->build_order, aur_dir, cli);
     }
 
     // Install repository packages through libalpm after review succeeds.
     if (!repo_pkgs.empty()) {
         terminal::section("Repository packages");
         terminal::info("Installing " + std::to_string(repo_pkgs.size()) + " package(s)");
-        int rc = alpm::install(repo_pkgs, cli.needed, cli.noconfirm,
-                               cli.ignore, cli.ignoregroup, cli.overwrite);
+        int rc;
+        if (geteuid() != 0 && alpm::uses_system_root()) {
+            std::vector<std::string> arguments{"--native-repo-install", "-S"};
+            if (cli.needed) arguments.push_back("--needed");
+            if (cli.noconfirm) arguments.push_back("--noconfirm");
+            if (!cli.config.empty()) {
+                arguments.push_back("--config");
+                arguments.push_back(std::filesystem::absolute(cli.config).string());
+            }
+            for (const auto& name : cli.ignore) { arguments.push_back("--ignore"); arguments.push_back(name); }
+            for (const auto& name : cli.ignoregroup) { arguments.push_back("--ignoregroup"); arguments.push_back(name); }
+            for (const auto& path : cli.overwrite) { arguments.push_back("--overwrite"); arguments.push_back(path); }
+            arguments.push_back("--");
+            arguments.insert(arguments.end(), repo_pkgs.begin(), repo_pkgs.end());
+            rc = process::privileged_self(std::move(arguments));
+            if (rc == 0) alpm::reload();
+        } else rc = alpm::install(repo_pkgs, cli.needed, cli.noconfirm,
+                                  cli.ignore, cli.ignoregroup, cli.overwrite);
         if (rc != 0) {
             std::cerr << "error: failed to install repository packages\n";
             return rc;
@@ -1209,21 +1268,7 @@ int run_sync_install(const cli::Cli& cli) {
         terminal::section("AUR packages");
         terminal::info("Building " + std::to_string(aur_pkgs.size()) + " package(s)");
 
-        for (size_t index = 0; index < aur_pkgs.size(); ++index) {
-            const auto& pkgname = aur_pkgs[index];
-            std::filesystem::current_path(aur_package_dirs[index]);
-
-            cli::Cli build_cli = cli;
-            build_cli.install = true;
-
-            auto sys_config = config::Config::load();
-            int rc = run_local_build(build_cli, sys_config);
-            if (rc != 0) {
-                std::cerr << "error: failed to build " << pkgname << "\n";
-                return rc;
-            }
-            std::cout << "\n";
-        }
+        if (const int rc = build_aur_stages(*aur_graph, aur_package_dirs, cli); rc != 0) return rc;
     }
 
     terminal::success("Install complete (repositories: " + std::to_string(repo_pkgs.size())
@@ -1246,10 +1291,14 @@ cli::Cli apply_user_config(cli::Cli cli, const config::UserConfig& cfg) {
     if (!cli.cleanbuild && cfg.clean_build) cli.cleanbuild = true;
     if (!cli.clean && cfg.clean)          cli.clean = true;
 
-    if (cli.lto == cli::OptMode::Auto && cfg.lto)       cli.lto = cli::OptMode::Enabled;
-    if (cli.mold == cli::OptMode::Auto && cfg.mold)     cli.mold = cli::OptMode::Enabled;
-    if (cli.graphite == cli::OptMode::Auto && cfg.graphite) cli.graphite = cli::OptMode::Enabled;
-    if (cli.polly == cli::OptMode::Auto && cfg.polly)   cli.polly = cli::OptMode::Enabled;
+    // Clean roots decide auto availability from their own tools. Explicit CLI
+    // choices still take precedence over those detections.
+    if (cli.chroot.empty()) {
+        if (cli.lto == cli::OptMode::Auto && cfg.lto)       cli.lto = cli::OptMode::Enabled;
+        if (cli.mold == cli::OptMode::Auto && cfg.mold)     cli.mold = cli::OptMode::Enabled;
+        if (cli.graphite == cli::OptMode::Auto && cfg.graphite) cli.graphite = cli::OptMode::Enabled;
+        if (cli.polly == cli::OptMode::Auto && cfg.polly)   cli.polly = cli::OptMode::Enabled;
+    }
 
     if (!cli.cc.has_value() && cfg.cc.has_value()) {
         cli.cc = (*cfg.cc == "clang" || *cfg.cc == "llvm") ? cli::Compiler::Clang : cli::Compiler::Gcc;
@@ -1261,6 +1310,13 @@ cli::Cli apply_user_config(cli::Cli cli, const config::UserConfig& cfg) {
 } // anonymous
 
 int main(int argc, char* argv[]) {
+    // Native transaction children never resolve AUR packages or source recipes.
+    const bool native_install = argc > 1 && std::string_view(argv[1]) == "--native-repo-install";
+    const bool native_upgrade = argc > 1 && std::string_view(argv[1]) == "--native-repo-upgrade";
+    if (native_install || native_upgrade) {
+        for (int i = 1; i < argc; ++i) argv[i] = argv[i + 1];
+        --argc;
+    }
     // Initialize the native libalpm backend used by all package operations.
     try {
         std::string pacman_config_path;
@@ -1281,6 +1337,30 @@ int main(int argc, char* argv[]) {
         raw_args.push_back(argv[i]);
     }
 
+    // Restore the saved graph before any remote resolution or repository
+    // transaction. Installed earlier stages must not disappear from the plan.
+    if (std::any_of(raw_args.begin(), raw_args.end(), [](const auto& argument) {
+        return argument == "--resume" || argument.starts_with("--resume=");
+    })) {
+        try {
+            if (!((raw_args.size() == 2 && raw_args.front() == "--resume") ||
+                  (raw_args.size() == 1 && raw_args.front().starts_with("--resume="))))
+                throw opt_error("use --resume FILE alone; the checkpoint restores the original options and package database");
+            const auto requested = cli::parse(argc, argv);
+            const auto saved = build::checkpoint::read(requested.resume);
+            alpm::shutdown();
+            alpm::init("/", "/var/lib/pacman/", saved.options.config.string());
+            const auto status = build::run_build_plan(saved.plan.dependencies, saved.plan.directories,
+                saved.options, saved.config, static_cast<int>(saved.options.build_jobs), saved.plan.build_only);
+            alpm::shutdown();
+            return status;
+        } catch (const std::exception& e) {
+            std::cerr << "error: cannot resume: " << e.what() << '\n';
+            alpm::shutdown();
+            return 1;
+        }
+    }
+
     // --flags: report the compiler and flags used to build packages, then exit.
     // Handled here so it works regardless of the operation and never needs root.
     if (std::find(raw_args.begin(), raw_args.end(), "--flags") != raw_args.end()) {
@@ -1298,20 +1378,35 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    // A real sync upgrade always refreshes and runs against the system
-    // databases, so authorize before starting it even when a preliminary
-    // check might appear current. An explicit dry-run never mutates them.
-    bool skip_sync_upgrade_reexec = false;
-    if (geteuid() != 0 && alpm::uses_system_root() && operations::is_sync_upgrade(raw_args)) {
+    if (native_install || native_upgrade) {
         try {
-            skip_sync_upgrade_reexec = cli::parse(argc, argv).dry_run;
-        } catch (const std::exception&) {
-            // Leave skip_sync_upgrade_reexec false; the normal path below
-            // re-parses and reports the error properly.
+            const auto cli = cli::parse(argc, argv);
+            if (geteuid() != 0 && alpm::uses_system_root())
+                throw package_error("Native repository transactions require root privileges");
+            if (cli.refresh_db) alpm::refresh_databases();
+            const int result = native_upgrade
+                ? alpm::system_upgrade(false, cli.noconfirm, cli.ignore, cli.ignoregroup, cli.overwrite)
+                : alpm::install(cli.packages, cli.needed, cli.noconfirm, cli.ignore, cli.ignoregroup, cli.overwrite);
+            alpm::shutdown();
+            return result;
+        } catch (const std::exception& e) {
+            std::cerr << "error: " << e.what() << '\n';
+            alpm::shutdown();
+            return 1;
         }
     }
 
-    if (!skip_sync_upgrade_reexec && geteuid() != 0 && alpm::uses_system_root() &&
+    // Keep recipe review, metadata evaluation, fetching and builds in the
+    // invoking user's process. Only native transaction children elevate.
+    const bool user_build_workflow = (!is_sync_download(raw_args) &&
+        (operations::is_sync_upgrade(raw_args) || is_sync_install(raw_args))) ||
+        std::any_of(raw_args.begin(), raw_args.end(), [](const auto& argument) {
+            return argument == "--aur" || argument == "--build" || argument == "-B" || argument == "-u";
+        });
+    const bool user_archive_workflow = std::any_of(raw_args.begin(), raw_args.end(), [](const auto& argument) {
+        return argument == "--upgrade" || argument.starts_with("-U");
+    });
+    if (!user_build_workflow && !user_archive_workflow && geteuid() != 0 && alpm::uses_system_root() &&
         operations::requires_root(raw_args)) {
         alpm::shutdown();
         return reexec_with_sudo(argc, argv);
@@ -1451,7 +1546,7 @@ int main(int argc, char* argv[]) {
         } catch (const std::exception& e) {
             std::cerr << "error: " << e.what() << "\n";
             alpm::shutdown();
-            return 1;
+            return failure_status(e);
         }
     } else if (!raw_args.empty() && (raw_args.front() == "-Sy" || raw_args.front() == "--refresh")) {
         try {
@@ -1522,9 +1617,9 @@ int main(int argc, char* argv[]) {
             }
             return found ? 0 : 1;
         } else if (cli.operation == cli::Cli::Op::Upgrade) {
-            std::vector<std::string> files;
-            for (const auto& arg : raw_args) if (!arg.empty() && arg.front() != '-') files.push_back(arg);
-            return alpm::install_files(files, cli.noconfirm);
+            auto files = cli.packages;
+            files.insert(files.end(), cli.extra_env.begin(), cli.extra_env.end());
+            return build::install_archives(files, cli);
         } else if (cli.operation == cli::Cli::Op::Sync && cli.sync_clean) {
             // -Sc drops cached versions that are no longer installed; -Scc wipes
             // every cache file and the downloaded sync databases.
@@ -1545,8 +1640,9 @@ int main(int argc, char* argv[]) {
             aur_cache::refresh();
             return run_upgrade(cli);
         } else if (cli.aur) {
+            const int result = run_aur_build(cli);
             alpm::shutdown();
-            return run_aur_build(cli);
+            return result;
         } else if (cli.getpkgbuild && !cli.packages.empty()) {
             // -G: Download PKGBUILD from AUR
             for (auto& pkgname : cli.packages) {
@@ -1624,7 +1720,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "error: " << e.what() << "\n";
         alpm::shutdown();
         aur_cache::shutdown();
-        return 1;
+        return failure_status(e);
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << "\n";
         alpm::shutdown();

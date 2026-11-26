@@ -10,7 +10,6 @@ url='https://github.com/lseman/pacmkr'
 license=('MIT')
 depends=('openssl' 'libalpm' 'gcc-libs')
 makedeps=('cmake' 'gcc' 'fakeroot' 'bsdtar' 'zstd' 'nlohmann-json')
-optdepends=('gtkmm-4.0: GTK4 desktop dashboard (pacmkr-gui)')
 provides=("${_pkgname}")
 conflicts=()
 source=("git+https://github.com/lseman/pacmkr.git#tag=v${pkgver}")
@@ -23,7 +22,6 @@ build() {
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/usr \
         -DPACMKR_BUILD_TESTS=ON \
-        -DPACMKR_BUILD_GTK_GUI=OFF \
         -DPACMKR_USE_OPENSSL=ON
     
     cmake --build build --parallel "$(nproc)"

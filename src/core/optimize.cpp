@@ -1,5 +1,6 @@
 #include "pacmkr/core/optimize.h"
 #include "pacmkr/core/error.h"
+#include "pacmkr/core/root_config.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -7,13 +8,19 @@
 #include <sstream>
 #include <thread>
 #include <numeric>
+#include <filesystem>
 
 namespace pacmkr::optimize {
 
 namespace {
 
-bool mold_available() {
-    return find_tool("mold").has_value();
+bool tool_available(const cli::Cli& options, const std::string& name) {
+    if (options.chroot.empty()) return find_tool(name).has_value();
+    namespace fs = std::filesystem;
+    const auto path = root_config::path(options.chroot / "root", fs::path("usr/bin") / name);
+    const auto status = fs::status(path);
+    return fs::is_regular_file(status) &&
+        (status.permissions() & (fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec)) != fs::perms::none;
 }
 
 } // anonymous
@@ -51,9 +58,9 @@ OptConfig OptConfig::from_cli(const cli::Cli& cli) {
 
     // Resolve graphite/polly based on compiler compatibility and availability.
     const bool graphite_avail = cfg.compiler == cli::Compiler::Gcc &&
-                                find_tool("gcc").has_value();
+                                tool_available(cli, "gcc");
     const bool polly_avail = cfg.compiler == cli::Compiler::Clang &&
-                             find_tool("polly-opt").has_value();
+                             tool_available(cli, "polly-opt");
 
     cfg.graphite = opt_active(cli.graphite, graphite_avail);
     cfg.polly = opt_active(cli.polly, polly_avail);
@@ -65,10 +72,10 @@ OptConfig OptConfig::from_cli(const cli::Cli& cli) {
     }
 
     // LTO: auto-detect by checking if the compiler supports -flto=auto.
-    cfg.lto = opt_active(cli.lto, find_tool(cfg.compiler == cli::Compiler::Gcc ? "gcc" : "clang").has_value());
+    cfg.lto = opt_active(cli.lto, tool_available(cli, cfg.compiler == cli::Compiler::Gcc ? "gcc" : "clang"));
 
     // Mold: enabled if explicitly set, auto, and tool available.
-    cfg.mold = opt_active(cli.mold, mold_available());
+    cfg.mold = opt_active(cli.mold, tool_available(cli, "mold"));
 
     return cfg;
 }

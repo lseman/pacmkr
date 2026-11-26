@@ -180,8 +180,56 @@ void test_aur_review_policy_parsing() {
 }
 
 void test_build_directory_parsing() {
+    const auto chroot = parse({"pacmkr", "--build", "--chroot", "clean root", "--chroot-package", "dependency.pkg.tar.zst"});
+    assert(chroot.chroot.is_absolute() && chroot.chroot.filename() == "clean root");
+    assert(chroot.chroot_packages.size() == 1 && std::filesystem::path(chroot.chroot_packages[0]).is_absolute());
+    for (const auto& arguments : {std::vector<std::string>{"pacmkr", "--chroot", ""},
+             {"pacmkr", "--chroot-package", "dependency.pkg.tar"},
+             {"pacmkr", "--build", "--chroot", "root", "--noextract"}}) {
+        bool rejected = false;
+        try { (void)parse(arguments); } catch (const std::exception&) { rejected = true; }
+        assert(rejected);
+    }
+    const auto checkpoint = parse({"pacmkr", "--build", "--checkpoint", "progress.json"});
+    assert(checkpoint.checkpoint.is_absolute() && checkpoint.checkpoint.filename() == "progress.json");
+    assert(parse({"pacmkr", "--resume=progress.json"}).resume == checkpoint.checkpoint);
+    for (const auto& arguments : {std::vector<std::string>{"pacmkr", "--checkpoint", ""},
+             {"pacmkr", "--resume", ""}, {"pacmkr", "--checkpoint", "a", "--resume", "a"},
+             {"pacmkr", "-Q", "--checkpoint", "a"}, {"pacmkr", "-Ss", "--checkpoint", "a", "terminal"},
+             {"pacmkr", "--build", "--checkpoint", "a", "--noarchive"}}) {
+        bool rejected = false;
+        try { (void)parse(arguments); }
+        catch (const std::exception&) { rejected = true; }
+        assert(rejected);
+    }
     auto directory = parse({"pacmkr", "--build", "--dir", "/tmp/build-here"});
     assert(directory.dir == "/tmp/build-here");
+    const auto providers = parse({"pacmkr", "-S", "--provider", "virtual=actual-member",
+                                  "--provider=other=second", "--provider=virtual<3=legacy",
+                                  "--provider=virtual>=3=current", "--provider=exact=2=second", "app"});
+    assert(providers.provider_choices.at("virtual") == "actual-member");
+    assert(providers.provider_choices.at("other") == "second");
+    assert(providers.provider_choices.at("virtual<3") == "legacy");
+    assert(providers.provider_choices.at("virtual>=3") == "current");
+    assert(providers.provider_choices.at("exact=2") == "second");
+    for (const auto* invalid : {"", "virtual", "=actual", "virtual=", "virtual>>2=actual", "../escape=actual"}) {
+        bool rejected = false;
+        try { (void)parse({"pacmkr", "--provider", invalid}); }
+        catch (const std::exception&) { rejected = true; }
+        assert(rejected);
+    }
+    bool conflict = false;
+    try { (void)parse({"pacmkr", "--provider=virtual=first", "--provider=virtual=second"}); }
+    catch (const std::exception&) { conflict = true; }
+    assert(conflict);
+    const auto reuse = parse({"pacmkr", "--build", "--reuse", "--rebuild", "--build-jobs", "2", "--fetch-jobs=8"});
+    assert(reuse.reuse && reuse.force && reuse.build_jobs == 2 && reuse.fetch_jobs == 8);
+    for (const auto* count : {"0", "65", "two", "2tail"}) {
+        bool rejected = false;
+        try { (void)parse({"pacmkr", "--build-jobs", count}); }
+        catch (const std::exception&) { rejected = true; }
+        assert(rejected);
+    }
 }
 
 } // namespace

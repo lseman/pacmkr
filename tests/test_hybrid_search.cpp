@@ -1,0 +1,92 @@
+#include "pacmkr/backend/hybrid_search.h"
+#include "pacmkr/backend/alpm.h"
+#include "pacmkr/backend/aur_cache.h"
+
+#include <cassert>
+#include <iostream>
+#include <limits>
+#include <cstdlib>
+#include <filesystem>
+#include <atomic>
+#include <thread>
+#include <semaphore>
+#include <chrono>
+
+namespace {
+std::vector<pacmkr::alpm::SearchPackage> repositories;
+std::vector<pacmkr::aur_cache::SearchResult> aur;
+unsigned int last_limit{};
+std::atomic_uint calls{};
+const auto owner = std::this_thread::get_id();
+bool verify_overlap{};
+std::binary_semaphore repository_started{0}, aur_started{0};
+}
+
+// Offline source fixtures exercise retrieval and ranking together.
+namespace pacmkr::alpm {
+std::vector<SearchPackage> get_sync_search_packages() {
+    assert(std::this_thread::get_id() == owner);
+    if (verify_overlap) {
+        repository_started.release();
+        assert(aur_started.try_acquire_for(std::chrono::seconds(5)));
+    }
+    ++calls;
+    return repositories;
+}
+}
+namespace pacmkr::aur_cache {
+std::vector<SearchResult> search(const std::string&, unsigned int limit, SortOrder) {
+    assert(std::this_thread::get_id() != owner);
+    if (verify_overlap) {
+        aur_started.release();
+        assert(repository_started.try_acquire_for(std::chrono::seconds(5)));
+    }
+    last_limit = limit;
+    ++calls;
+    return aur;
+}
+}
+
+int main() {
+    char pattern[] = "/tmp/pacmkr-hybrid-search-XXXXXX";
+    const auto temporary = mkdtemp(pattern);
+    assert(temporary);
+    const std::optional<std::string> previous_cache = std::getenv("XDG_CACHE_HOME")
+        ? std::optional<std::string>(std::getenv("XDG_CACHE_HOME")) : std::nullopt;
+    assert(setenv("XDG_CACHE_HOME", temporary, 1) == 0);
+    using namespace pacmkr;
+    alpm::SearchPackage terminal;
+    terminal.name = "terminal";
+    terminal.desc = "Fast terminal emulator";
+    terminal.origin_db = "extra";
+    repositories.push_back(terminal);
+    aur_cache::SearchResult duplicate{};
+    duplicate.name = terminal.name;
+    duplicate.desc = terminal.desc;
+    duplicate.popularity = 100.0;
+    aur.push_back(duplicate);
+
+    assert(hybrid_search::search("terminal", 0).empty());
+    assert(hybrid_search::search("---").empty());
+    assert(calls == 0);
+    verify_overlap = true;
+    const auto results = hybrid_search::search("termnal emulatr");
+    verify_overlap = false;
+    assert(results.size() == 2);
+    assert(results[0].source == hybrid_search::Source::Repository);
+    assert(results[0].relevance_score == results[1].relevance_score);
+    assert(results[0].desc == terminal.desc);
+    assert(hybrid_search::search("TERMINAL", 1).front().source == hybrid_search::Source::Repository);
+    assert(hybrid_search::search("terminal missing").empty());
+    hybrid_search::search("terminal", std::numeric_limits<unsigned int>::max());
+    assert(last_limit == std::numeric_limits<unsigned int>::max());
+    auto added = terminal;
+    added.name = "astronomy";
+    added.desc = "star catalog";
+    repositories.push_back(added);
+    assert(hybrid_search::search("astronomy", 1).front().name == "astronomy");
+    if (previous_cache) setenv("XDG_CACHE_HOME", previous_cache->c_str(), 1);
+    else unsetenv("XDG_CACHE_HOME");
+    std::filesystem::remove_all(temporary);
+    std::cout << "All hybrid search tests passed.\n";
+}

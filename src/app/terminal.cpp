@@ -1,107 +1,463 @@
 #include "pacmkr/app/terminal.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <sstream>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 namespace pacmkr::terminal {
 namespace {
 std::mutex output_mutex;
 
-// True while an interactive progress line has been drawn but not yet
-// terminated with a newline. Any other output must break the line first so it
-// does not land appended to the half-drawn bar. Guarded by output_mutex.
-bool progress_line_open = false;
+// True while an interactive live line has been drawn but not yet terminated
+// with a newline. Any other output must break the line first. Guarded by
+// output_mutex.
+bool live_line_open = false;
 
-const char* cyan()  { return interactive() ? "\033[1;36m" : ""; }
-const char* green() { return interactive() ? "\033[1;32m" : ""; }
-const char* yellow(){ return interactive() ? "\033[1;33m" : ""; }
-const char* dim()   { return interactive() ? "\033[2m" : ""; }
-const char* reset() { return interactive() ? "\033[0m" : ""; }
+bool color_enabled() {
+    static const bool enabled = [] {
+        const char* no_color = std::getenv("NO_COLOR");
+        return !(no_color && *no_color);
+    }();
+    return enabled && interactive();
+}
 
-// Move off an open progress line (clearing it) so the caller can print on a
-// fresh line. Must be called with output_mutex held.
-void end_progress_line() {
-    if (!progress_line_open) return;
+const char* sgr(const char* code) { return color_enabled() ? code : ""; }
+const char* cyan()   { return sgr("\033[1;36m"); }
+const char* green()  { return sgr("\033[1;32m"); }
+const char* yellow() { return sgr("\033[1;33m"); }
+const char* red()    { return sgr("\033[1;31m"); }
+const char* dim()    { return sgr("\033[2m"); }
+const char* bold()   { return sgr("\033[1m"); }
+const char* reset()  { return sgr("\033[0m"); }
+
+double now_seconds() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+// Move off an open live line (clearing it). Call with output_mutex held.
+void end_live_line() {
+    if (!live_line_open) return;
     std::cout << "\r\033[2K" << std::flush;
-    progress_line_open = false;
-}
+    live_line_open = false;
 }
 
-bool interactive() { return isatty(STDOUT_FILENO) != 0; }
+std::string pad_to(const std::string& text, std::size_t cells) {
+    const auto w = display_width(text);
+    return w >= cells ? text : text + std::string(cells - w, ' ');
+}
+
+// Per-label state for byte transfers.
+struct Transfer {
+    double start{0};
+    double last_draw{0};
+    RateMeter meter;
+};
+std::map<std::string, Transfer> transfers;
+std::string live_owner;  // label currently drawing the live transfer line
+}
+
+// ─── Formatting helpers ─────────────────────────────────────────────
+
+bool interactive() {
+    const char* term = std::getenv("TERM");
+    return isatty(STDOUT_FILENO) != 0 && (!term || std::string_view(term) != "dumb");
+}
+
+int width() {
+    winsize ws{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 20) return ws.ws_col;
+    return 80;
+}
+
+std::string format_bytes(std::uint64_t bytes) {
+    static const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    double value = static_cast<double>(bytes);
+    int unit = 0;
+    while (value >= 1024.0 && unit < 4) { value /= 1024.0; ++unit; }
+    std::ostringstream out;
+    if (unit == 0) out << bytes << " B";
+    else out << std::fixed << std::setprecision(value >= 100 ? 0 : value >= 10 ? 1 : 2)
+             << value << ' ' << units[unit];
+    return out.str();
+}
+
+std::string format_pair(std::uint64_t done, std::uint64_t total) {
+    // "1.12/3.00 MiB" when both share a unit, otherwise "900 KiB / 3.00 MiB".
+    const auto whole = format_bytes(total);
+    const auto part = format_bytes(done);
+    const auto unit_of = [](const std::string& s) { return s.substr(s.find(' ') + 1); };
+    if (unit_of(whole) == unit_of(part)) return part.substr(0, part.find(' ')) + "/" + whole;
+    return part + " / " + whole;
+}
+
+std::string format_rate(double bytes_per_second) {
+    if (!(bytes_per_second > 0)) return "0 B/s";
+    return format_bytes(static_cast<std::uint64_t>(bytes_per_second)) + "/s";
+}
+
+std::string format_duration(double seconds) {
+    if (!(seconds >= 0)) seconds = 0;
+    std::ostringstream out;
+    if (seconds < 10) {
+        out << std::fixed << std::setprecision(1) << seconds << 's';
+    } else if (seconds < 60) {
+        out << static_cast<int>(seconds) << 's';
+    } else if (seconds < 3600) {
+        const int total = static_cast<int>(seconds);
+        out << total / 60 << "m " << std::setw(2) << std::setfill('0') << total % 60 << 's';
+    } else {
+        const int total = static_cast<int>(seconds);
+        out << total / 3600 << "h " << std::setw(2) << std::setfill('0')
+            << (total % 3600) / 60 << 'm';
+    }
+    return out.str();
+}
+
+std::string render_bar(double fraction, int cells) {
+    if (cells <= 0) return {};
+    if (!(fraction > 0)) fraction = 0;
+    if (fraction > 1) fraction = 1;
+    static const char* partial[] = {"", "▏", "▎", "▍", "▌", "▋", "▊", "▉"};
+    const int eighths = static_cast<int>(std::floor(fraction * cells * 8 + 1e-9));
+    const int full = eighths / 8;
+    const int rest = eighths % 8;
+    std::string bar;
+    for (int i = 0; i < full; ++i) bar += "█";
+    int used = full;
+    if (rest > 0 && used < cells) { bar += partial[rest]; ++used; }
+    for (; used < cells; ++used) bar += "░";
+    return bar;
+}
+
+std::size_t display_width(const std::string& text) {
+    std::size_t cells = 0;
+    for (unsigned char c : text) if ((c & 0xC0) != 0x80) ++cells;
+    return cells;
+}
+
+std::string truncate(const std::string& text, std::size_t cells) {
+    if (display_width(text) <= cells) return text;
+    if (cells == 0) return {};
+    std::size_t seen = 0, i = 0;
+    for (; i < text.size(); ++i) {
+        if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80) {
+            if (seen == cells - 1) break;
+            ++seen;
+        }
+    }
+    return text.substr(0, i) + "…";
+}
+
+void RateMeter::sample(std::uint64_t bytes, double now) {
+    if (!primed_) {
+        primed_ = true;
+        last_time_ = now;
+        last_bytes_ = bytes;
+        return;
+    }
+    const double dt = now - last_time_;
+    if (dt < 0.2) return;  // too short a window to be meaningful
+    const double instant = bytes >= last_bytes_
+        ? static_cast<double>(bytes - last_bytes_) / dt : 0.0;
+    rate_ = rate_ > 0 ? 0.7 * rate_ + 0.3 * instant : instant;
+    last_time_ = now;
+    last_bytes_ = bytes;
+}
+
+double RateMeter::eta(std::uint64_t remaining) const {
+    if (rate_ < 1.0) return -1.0;
+    return static_cast<double>(remaining) / rate_;
+}
+
+// ─── Messages ───────────────────────────────────────────────────────
 
 void title(const std::string& text) {
     std::lock_guard<std::mutex> lock(output_mutex);
     if (!interactive()) { std::cout << "==> " << text << "\n"; return; }
-    end_progress_line();
-    std::cout << "\n" << cyan() << "  ◆ " << text << reset() << "\n";
+    end_live_line();
+    std::cout << "\n" << cyan() << "  ◆ " << text << reset() << "\n"
+              << dim();
+    for (std::size_t i = 0; i < std::min<std::size_t>(display_width(text) + 4, 60); ++i) std::cout << "─";
+    std::cout << reset() << "\n";
 }
 
 void section(const std::string& text) {
     std::lock_guard<std::mutex> lock(output_mutex);
-    if (!interactive()) { std::cout << "==> " << text << "\n"; return; }
-    end_progress_line();
-    std::cout << "\n" << cyan() << ":: " << reset() << text << "\n";
+    if (!interactive()) { std::cout << "==> " << text << "\n" << std::flush; return; }
+    end_live_line();
+    std::cout << "\n" << cyan() << ":: " << reset() << bold() << text << reset() << "\n";
 }
 
 void info(const std::string& text) {
     std::lock_guard<std::mutex> lock(output_mutex);
-    if (!interactive()) { std::cout << "==> " << text << "\n"; return; }
-    end_progress_line();
+    if (!interactive()) { std::cout << "==> " << text << "\n" << std::flush; return; }
+    end_live_line();
     std::cout << dim() << "   → " << reset() << text << "\n";
 }
 
 void success(const std::string& text) {
     std::lock_guard<std::mutex> lock(output_mutex);
     if (!interactive()) { std::cout << "==> " << text << "\n"; return; }
-    end_progress_line();
+    end_live_line();
     std::cout << green() << "   ✓ " << reset() << text << "\n";
 }
 
 void warning(const std::string& text) {
     std::lock_guard<std::mutex> lock(output_mutex);
     if (!interactive()) { std::cerr << "warning: " << text << "\n"; return; }
-    end_progress_line();
-    std::cerr << yellow() << "warning: " << reset() << text << "\n";
+    end_live_line();
+    std::cerr << yellow() << "   ! " << reset() << text << "\n";
 }
+
+void error(const std::string& text) {
+    std::lock_guard<std::mutex> lock(output_mutex);
+    if (!interactive()) { std::cerr << "error: " << text << "\n"; return; }
+    end_live_line();
+    std::cerr << red() << "   ✗ " << reset() << text << "\n";
+}
+
+void detail(const std::string& text) {
+    std::lock_guard<std::mutex> lock(output_mutex);
+    if (!interactive()) { std::cout << "    " << text << "\n"; return; }
+    end_live_line();
+    std::cout << dim() << "     " << text << reset() << "\n";
+}
+
+void output(std::string_view text) {
+    std::lock_guard<std::mutex> lock(output_mutex);
+    end_live_line();
+    std::cout.write(text.data(), static_cast<std::streamsize>(text.size()));
+    std::cout << std::flush;
+}
+
+void kv(const std::string& key, const std::string& value) {
+    std::lock_guard<std::mutex> lock(output_mutex);
+    if (!interactive()) { std::cout << "    " << key << ": " << value << "\n" << std::flush; return; }
+    end_live_line();
+    std::cout << "   " << dim() << pad_to(key, 11) << reset() << value << "\n";
+}
+
+void step(std::size_t index, std::size_t count, const std::string& text) {
+    std::lock_guard<std::mutex> lock(output_mutex);
+    if (!interactive()) {
+        std::cout << "==> [" << index << "/" << count << "] " << text << "\n";
+        return;
+    }
+    end_live_line();
+    std::cout << "\n" << cyan() << "  [" << index << "/" << count << "] " << reset()
+              << bold() << text << reset() << "\n";
+}
+
+// ─── Progress ───────────────────────────────────────────────────────
 
 void progress(const std::string& label, int percent, std::size_t current,
               std::size_t total, bool done, const std::string& suffix) {
     std::lock_guard<std::mutex> lock(output_mutex);
     percent = std::max(0, std::min(100, percent));
+    static std::string previous_label;
+    static int previous_percent = -1;
+    static double previous_draw = 0;
+    const bool changed = previous_label != label || percent < previous_percent;
+    const double now = now_seconds();
+    if (!changed && !done && now - previous_draw < 0.08) return;
+    previous_label = label;
+    previous_percent = percent;
+    previous_draw = now;
     if (!interactive()) {
+        if (changed && !done) std::cout << "==> " << label << "\n" << std::flush;
         if (done) std::cout << "   " << label << ": " << (suffix.empty() ? "done" : suffix) << "\n";
         return;
     }
-    // Fixed columns so every bar lines up regardless of label length:
-    //    <label:24>  [<bar:26>] <pct:4>  <detail>
-    constexpr int label_col = 24;
-    constexpr int bar_width = 26;
-
-    std::string name = label;
-    if (name.size() > static_cast<std::size_t>(label_col))
-        name = name.substr(0, label_col - 1) + "…";
-
-    const int filled = percent * bar_width / 100;
-    std::string bar(filled, '=');
-    if (filled < bar_width) bar += ">" + std::string(bar_width - filled - 1, ' ');
-
-    std::string detail = suffix;
-    if (detail.empty() && total) {
+    if (width() < 60) {
+        const std::string summary = (total ? "[" + std::to_string(current) + "/" +
+            std::to_string(total) + "] " : "") + label + "  " +
+            (done ? (suffix.empty() ? "done" : suffix) : std::to_string(percent) + "%");
+        std::cout << "\r\033[2K" << truncate(summary, static_cast<std::size_t>(width() - 1));
+        if (done) std::cout << '\n';
+        live_line_open = !done;
+        std::cout << std::flush;
+        return;
+    }
+    const int label_col = std::min(24, std::max(10, width() / 4));
+    std::string detail_text = suffix;
+    if (detail_text.empty() && total) {
         std::ostringstream count;
         count << current << "/" << total;
-        detail = count.str();
+        detail_text = count.str();
+    }
+    const int fixed = 3 + label_col + 2 + 2 + 5;  // indent, label, gaps, pct
+    const int room = width() - fixed - static_cast<int>(display_width(detail_text)) - 3;
+    const int bar_cells = std::max(8, std::min(30, room));
+
+    std::cout << "\r\033[2K";
+    if (done) {
+        std::cout << green() << "   ✓ " << reset() << pad_to(truncate(label, label_col - 2), label_col - 2);
+        std::cout << "  " << detail_text << "\n";
+        live_line_open = false;
+    } else {
+        std::cout << "   " << pad_to(truncate(label, label_col), label_col) << "  "
+                  << cyan() << render_bar(percent / 100.0, bar_cells) << reset()
+                  << " " << std::right << std::setw(3) << percent << "%";
+        if (!detail_text.empty()) std::cout << "  " << dim() << detail_text << reset();
+        live_line_open = true;
+    }
+    std::cout << std::flush;
+}
+
+void transfer(const std::string& label, std::uint64_t downloaded, std::uint64_t total,
+              bool finished, const std::string& status) {
+    std::lock_guard<std::mutex> lock(output_mutex);
+    const double now = now_seconds();
+    auto [entry, started] = transfers.try_emplace(label);
+    auto& t = entry->second;
+    if (started) {
+        t.start = now;
+        if (!interactive() && !finished)
+            std::cout << "==> Downloading " << label
+                      << (total ? " (" + format_bytes(total) + ")" : "") << "\n" << std::flush;
+    }
+    t.meter.sample(downloaded, now);
+
+    const double elapsed = std::max(0.001, now - t.start);
+
+    if (finished) {
+        std::string summary = status;
+        if (summary.empty() && downloaded == 0) summary = "done";
+        if (summary.empty()) {
+            summary = format_bytes(downloaded) + " in " + format_duration(elapsed);
+            if (downloaded > 0 && elapsed >= 0.2)
+                summary += "  " + format_rate(static_cast<double>(downloaded) / elapsed);
+        }
+        transfers.erase(label);
+        const bool owner = live_owner == label;
+        if (owner) live_owner.clear();
+        if (!interactive()) { std::cout << "   " << label << ": " << summary << "\n"; return; }
+        // A completed background transfer must start on its own line too.
+        end_live_line();
+        const bool failed = status == "failed";
+        const int label_col = std::min(24, std::max(10, width() / 4));
+        std::cout << (failed ? red() : green()) << (failed ? "   ✗ " : "   ✓ ") << reset()
+                  << pad_to(truncate(label, label_col - 2), label_col - 2) << "  "
+                  << (status == "up to date" || status == "no signature" ? dim() : "")
+                  << summary << reset() << "\n" << std::flush;
+        return;
     }
 
-    std::cout << "\r\033[2K   " << std::left << std::setw(label_col) << name
-              << "  " << cyan() << "[" << bar << "]" << reset()
-              << " " << std::right << std::setw(3) << percent << "%";
-    if (!detail.empty()) std::cout << "  " << dim() << detail << reset();
-    if (done) std::cout << "\n";
-    std::cout << std::flush;
-    progress_line_open = !done;
+    if (!interactive()) return;
+    if (live_owner.empty()) live_owner = label;
+    if (live_owner != label) return;                       // someone else is drawing
+    if (now - t.last_draw < 0.05) return;                  // throttle redraws
+    t.last_draw = now;
+
+    if (width() < 60) {
+        const std::string summary = label + "  " + (total ? format_pair(downloaded, total) : format_bytes(downloaded));
+        std::cout << "\r\033[2K" << truncate(summary, static_cast<std::size_t>(width() - 1)) << std::flush;
+        live_line_open = true;
+        return;
+    }
+
+    const int label_col = std::min(24, std::max(10, width() / 4));
+    const double fraction = total ? static_cast<double>(downloaded) / static_cast<double>(total) : 0.0;
+    const int percent = static_cast<int>(std::floor(std::min(1.0, fraction) * 100));
+
+    // Show nothing for the rate until the meter has a real window to measure.
+    const double rate = t.meter.rate() > 0 ? t.meter.rate()
+                      : (elapsed >= 0.5 ? static_cast<double>(downloaded) / elapsed : 0.0);
+    std::string sizes = total ? format_pair(downloaded, total) : format_bytes(downloaded);
+    std::string speed = rate > 0 ? format_rate(rate) : "";
+    const double eta = (total && rate > 0) ? t.meter.eta(total > downloaded ? total - downloaded : 0) : -1.0;
+    std::string eta_text = eta >= 0 ? "ETA " + format_duration(eta) : "";
+
+    auto tail = [&](bool with_eta, bool with_sizes) {
+        std::string s;
+        if (with_sizes) s += "  " + sizes;
+        if (!speed.empty()) s += "  " + speed;
+        if (with_eta && !eta_text.empty()) s += "  " + eta_text;
+        return s;
+    };
+    // Bar width is decided from the widest tail so it does not jitter as the
+    // numbers change; optional columns are dropped on narrow terminals.
+    constexpr int kWidestTail = 36;
+    bool with_eta = true, with_sizes = true;
+    const int fixed = 3 + label_col + 2 + 1 + (total ? 5 : 0);
+    auto bar_room = [&] { return width() - fixed - (with_sizes ? kWidestTail : 22) + (with_eta ? 0 : 10) - 1; };
+    if (bar_room() < 10) with_eta = false;
+    if (bar_room() < 10) with_sizes = false;
+    const int bar_cells = std::max(6, std::min(32, bar_room()));
+
+    std::cout << "\r\033[2K   " << pad_to(truncate(label, label_col), label_col) << "  ";
+    if (total) {
+        std::cout << cyan() << render_bar(fraction, bar_cells) << reset() << " "
+                  << std::right << std::setw(3) << percent << "%";
+    } else {
+        // Unknown size: bouncing marker.
+        const int pos = static_cast<int>(elapsed * 12) % (bar_cells * 2 - 2 > 0 ? bar_cells * 2 - 2 : 1);
+        const int idx = pos < bar_cells ? pos : (bar_cells * 2 - 2 - pos);
+        std::string bar;
+        for (int i = 0; i < bar_cells; ++i) bar += (i == idx ? "█" : "░");
+        std::cout << cyan() << bar << reset();
+    }
+    std::cout << dim() << tail(with_eta, with_sizes) << reset() << std::flush;
+    live_line_open = true;
 }
+
+// ─── LiveStatus ─────────────────────────────────────────────────────
+
+LiveStatus::LiveStatus(std::string label)
+    : label_(std::move(label)), start_(std::chrono::steady_clock::now()) {}
+
+LiveStatus::~LiveStatus() {
+    if (finished_) return;
+    std::lock_guard<std::mutex> lock(output_mutex);
+    end_live_line();
+}
+
+double LiveStatus::elapsed_seconds() const {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
+}
+
+void LiveStatus::tick(const std::string& phase, const std::string& snippet) {
+    if (!interactive() || finished_) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_draw_ < std::chrono::milliseconds(80)) return;
+    last_draw_ = now;
+
+    static const char* frames[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+    std::lock_guard<std::mutex> lock(output_mutex);
+    const int w = width();
+    const std::string clock = format_duration(elapsed_seconds());
+    std::string head = pad_to(truncate(label_, 28), 0) + "  " + phase;
+    const int used = 5 + static_cast<int>(display_width(head)) + 2 + static_cast<int>(display_width(clock));
+    std::string tail;
+    if (!snippet.empty() && w - used > 14) tail = "  " + truncate(snippet, static_cast<std::size_t>(w - used - 3));
+
+    std::cout << "\r\033[2K   " << cyan() << frames[frame_++ % 10] << reset() << " "
+              << bold() << truncate(label_, 28) << reset() << "  " << phase
+              << "  " << dim() << clock << tail << reset() << std::flush;
+    live_line_open = true;
+}
+
+void LiveStatus::finish(bool ok, const std::string& text) {
+    if (finished_) return;
+    finished_ = true;
+    std::lock_guard<std::mutex> lock(output_mutex);
+    const std::string clock = format_duration(elapsed_seconds());
+    if (!interactive()) {
+        (ok ? std::cout : std::cerr) << "==> " << text << " (" << clock << ")\n";
+        return;
+    }
+    end_live_line();
+    (ok ? std::cout : std::cerr) << (ok ? green() : red()) << (ok ? "   ✓ " : "   ✗ ") << reset()
+                                 << text << "  " << dim() << clock << reset() << "\n" << std::flush;
+}
+
 } // namespace pacmkr::terminal

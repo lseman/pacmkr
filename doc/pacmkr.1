@@ -97,6 +97,49 @@ installed or repository package \(em including via
 and version constraints \(em are skipped; virtual dependencies are resolved
 to a real AUR provider.
 .TP
+.BI \-\-provider " DEPENDENCY=PACKAGE"
+Select an actual AUR provider package, not a package-base name. May be repeated
+for different dependencies. Every reachable version constraint is validated
+against the package version or an explicitly versioned provides entry.
+An expression-specific choice overrides a bare-name default, for example
+.B \-\-provider 'virtual<3=legacy' \-\-provider 'virtual>=3=current'.
+A common provider is preferred; compatible differently named packages may
+provide different versions of the same dependency.
+An unversioned provision cannot borrow the provider package's version.
+Interactive terminals offer a choice when several providers remain.
+Noninteractive, \-\-noconfirm and dry-run invocations require explicit choices.
+Already requested provider packages take precedence over adding another one.
+Conflicting selections and incompatible versions abort before recipe execution.
+.TP
+.BI \-\-chroot " DIR"
+Build in fresh Arch devtools copies of DIR/root. Prepare it with
+mkarchroot DIR/root base-devel. Requires complete builds. Resolve dependencies
+against the prepared root; pass earlier build stages into later copies without
+installing build-only dependencies on the host. Devtools evaluates metadata
+and verifies sources as the invoking host user, so recipe review is still required.
+Local builds install only with \-\-install; AUR installation commands install
+requested packages after all stages succeed. Checkpoints validate the root too.
+.TP
+.BI \-\-chroot-package " FILE"
+Supply an additional dependency archive to chroot builds. Repeatable; requires
+\-\-chroot. Its metadata participates in dependency resolution.
+.TP
+.BI \-\-checkpoint " FILE"
+Save a recoverable build plan in a new private file. Supported for complete
+local and AUR builds, including dependency stages. Finished workers are saved
+before installation. Existing checkpoint files are not overwritten.
+.TP
+.BI \-\-resume " FILE"
+Continue a checkpoint using this option alone. Restores the saved dependency
+graph, effective build options and original package database without remote
+resolution or fetching. Validates recorded recipe inputs, configuration,
+environment, tools, installed package versions and archive/signature/source
+receipt hashes. Verified completed units and stages are skipped. Unfinished
+units restart cleanly. An interrupted archive installation can be replayed
+when database changes match its recorded archives; unrelated changes abort.
+Changed inputs, tool or pacmkr executables, corrupt archives, and unverified
+repository-dependency transactions require inspection and a new plan.
+.TP
 .B \-\-noreview
 Explicitly skip inspection of changed AUR files. By default pacmkr shows the
 complete Git diff since the last approved commit and requires approval before
@@ -175,16 +218,16 @@ Extra flags passed through to the build (for example
 .SH LOCAL BUILD
 With
 .B \-\-build
-(or when a PKGBUILD path is given) pacmkr runs its own PKGBUILD\-compatible
-pipeline without delegating the build to makepkg. It evaluates metadata with
-Bash semantics, downloads and verifies sources, updates VCS versions through
+(or when a PKGBUILD path is given) pacmkr evaluates metadata with Bash semantics
+and delegates source verification, building and packaging to makepkg. This includes
+updating VCS versions through
 .BR pkgver() ,
 then runs
 .BR prepare() ", " build() ", " check() ", and " package() .
 Split-package overrides are captured after each
 .BR package_*() ,
 including package-specific dependencies, descriptions, architectures,
-install scripts, and changelogs. Native archives contain
+install scripts, and changelogs. Package archives contain
 .B .PKGINFO,
 .B .BUILDINFO,
 and a compressed
@@ -204,6 +247,26 @@ Relevant makepkg\-style options include
 .BR \-\-sign ", "
 .BR \-r / \-\-rmdeps ", and "
 .BR \-\-printsrcinfo .
+.TP
+.B \-\-reuse
+Opt in to archive reuse for non-VCS recipes with strongly checksummed remote
+sources. Fingerprint recipe inputs, installed package versions, build settings,
+tools and environment, then verify exact output paths and SHA256 hashes before
+skipping a build. Unchanged local recipe inputs are required. A cache miss
+for an eligible recipe rebuilds with clean sources and overwrites old outputs.
+Recipes depending on inputs outside the fingerprint must be built without reuse.
+.TP
+.B \-\-rebuild
+Force a build, bypassing an archive cache hit. Equivalent to \-\-force.
+.TP
+.B \-\-build\-jobs N
+Maximum simultaneous package builds (1 to 64, default 4), also constrained by
+the compiler CPU budget.
+.TP
+.B \-\-fetch\-jobs N
+Maximum simultaneous AUR package-base Git fetches (1 to 64, default 4).
+All fetches finish before serial review and recipe evaluation.
+.PP
 Build logs for every attempt are written under
 .IR ~/.cache/pacmkr/logs/ .
 .SH TRANSACTION OPTIONS

@@ -6,12 +6,14 @@
 #include <fstream>
 #include <filesystem>
 #include <iostream>
+#include <cctype>
 #include <cstring>
 #include <sstream>
 #include <cstdlib>
 #include <array>
 #include <cerrno>
 #include <sys/wait.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
 #include <thread>
@@ -95,6 +97,74 @@ int run_process(const std::vector<std::string>& args, std::string* output = null
     int status = 0;
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+}
+
+/// Last Content-Length in a (possibly redirected) HTTP header dump; 0 if absent.
+unsigned long long content_length_from_headers(const std::string& headers) {
+    unsigned long long length = 0;
+    std::istringstream in(headers);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("HTTP/", 0) == 0) length = 0;  // new response in a redirect chain
+        constexpr const char* key = "content-length:";
+        if (line.size() > 15) {
+            std::string lower = line.substr(0, 15);
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lower == key) {
+                try { length = std::stoull(line.substr(15)); } catch (...) { length = 0; }
+            }
+        }
+    }
+    return length;
+}
+
+/// Download `url` to `destination` with a live progress bar (speed, size, ETA).
+/// The file appears at `destination` only once it is complete.
+bool download_with_progress(const std::string& url, const std::filesystem::path& destination,
+                            const std::string& label) {
+    std::string headers;
+    run_process({"curl", "--silent", "--head", "--location", "--max-time", "10", "--url", url}, &headers);
+    const auto total = content_length_from_headers(headers);
+
+    auto part = destination;
+    part += ".part";
+    std::error_code ec;
+    std::filesystem::remove(part, ec);
+
+    const pid_t child = fork();
+    if (child < 0) return false;
+    if (child == 0) {
+        const int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) { dup2(null, STDOUT_FILENO); dup2(null, STDERR_FILENO); close(null); }
+        execlp("curl", "curl", "--fail", "--location", "--silent", "--show-error",
+               "--output", part.c_str(), "--url", url.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+
+    int status = 0;
+    for (;;) {
+        const pid_t done = waitpid(child, &status, WNOHANG);
+        if (done == child) break;
+        if (done < 0 && errno != EINTR) { status = -1; break; }
+        std::error_code size_ec;
+        const auto size = std::filesystem::file_size(part, size_ec);
+        if (!size_ec) terminal::transfer(label, size, total);
+        usleep(100 * 1000);
+    }
+
+    const bool ok = status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    std::error_code size_ec;
+    const auto final_size = std::filesystem::file_size(part, size_ec);
+    if (ok) {
+        std::filesystem::rename(part, destination, ec);
+        terminal::transfer(label, size_ec ? 0 : final_size, total, true);
+        return !ec;
+    }
+    std::filesystem::remove(part, ec);
+    terminal::transfer(label, 0, total, true, "failed");
+    return false;
 }
 
 bool is_archive(const std::string& name) {
@@ -270,8 +340,7 @@ void SourceHandler::download_source(const std::string& source_spec,
 
     if (!std::filesystem::exists(cached)) {
         if (parsed.location.find("://") != std::string::npos) {
-            terminal::info("Downloading " + filename);
-            if (run_process({"curl", "--fail", "--location", "--output", cached.string(), parsed.location}) != 0)
+            if (!download_with_progress(parsed.location, cached, filename))
                 throw source_error("Failed to download: " + parsed.location);
         } else {
             auto local = std::filesystem::absolute(parsed.location);

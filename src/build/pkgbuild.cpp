@@ -1,4 +1,5 @@
 #include "pacmkr/build/pkgbuild.h"
+#include "pacmkr/build/privileges.h"
 #include "pacmkr/core/error.h"
 
 #include <fstream>
@@ -111,6 +112,7 @@ std::vector<std::string> nul_fields(const std::string& data) {
 }
 
 EvaluatedMetadata evaluate_file(const std::filesystem::path& path) {
+    build::require_unprivileged();
     // PKGBUILDs are Bash programs, not declarative files. This evaluator is
     // owned by pacmkr and emits a NUL-delimited protocol so ordinary quoting,
     // whitespace, substitutions, and arrays retain their Bash semantics.
@@ -277,6 +279,7 @@ void apply_evaluated(Pkgbuild& pkg, const EvaluatedMetadata& evaluated) {
 
 std::string evaluate_pkgver(const std::filesystem::path& path,
                             const std::filesystem::path& srcdir) {
+    build::require_unprivileged();
     static constexpr char script[] = R"BASH(
 set -e
 unset BASH_ENV ENV CDPATH

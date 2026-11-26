@@ -2,60 +2,68 @@
 #include "pacmkr/core/package.h"
 
 #include <cassert>
-#include <array>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
+#include <fcntl.h>
 #include <iostream>
 #include <sys/wait.h>
+#include <sys/prctl.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
+#include <json.hpp>
 
 namespace fs = std::filesystem;
 
+static std::string read_text(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    assert(input);
+    return {std::istreambuf_iterator<char>(input), {}};
+}
+
 static int run(const fs::path& config, const fs::path& cache,
-               const std::vector<std::string>& arguments) {
+               const std::vector<std::string>& arguments, const fs::path& output = {},
+               const fs::path& interrupt_ready = {}, int interrupt_signal = SIGINT) {
     const pid_t child = fork();
     assert(child >= 0);
     if (child == 0) {
+        if (!output.empty()) {
+            const int fd = open(output.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            assert(fd >= 0);
+            assert(dup2(fd, STDOUT_FILENO) >= 0);
+            assert(dup2(fd, STDERR_FILENO) >= 0);
+            close(fd);
+        }
         setenv("XDG_CACHE_HOME", cache.c_str(), 1);
-        setenv("SOURCE_DATE_EPOCH", "1700000000", 1);
-        std::vector<std::string> storage{PACMKR_TEST_EXECUTABLE, "--config", config.string()};
-        storage.insert(storage.end(), arguments.begin(), arguments.end());
+        setenv("XDG_STATE_HOME", (cache / "state").c_str(), 1);
+        std::vector<std::string> storage{PACMKR_TEST_EXECUTABLE};
+        const bool native = !arguments.empty() && arguments.front().starts_with("--native-repo-");
+        if (native) storage.push_back(arguments.front());
+        if (arguments.empty() || arguments.front() != "--resume")
+            storage.insert(storage.end(), {"--config", config.string()});
+        storage.insert(storage.end(), arguments.begin() + (native ? 1 : 0), arguments.end());
         std::vector<char*> argv;
         for (auto& value : storage) argv.push_back(value.data());
         argv.push_back(nullptr);
         execv(PACMKR_TEST_EXECUTABLE, argv.data());
         _exit(126);
     }
+    if (!interrupt_ready.empty()) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool ready = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            pid_t first{}, second{};
+            if (std::ifstream(interrupt_ready) >> first >> second) { ready = first > 0 && second > 0; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(ready);
+        assert(kill(child, interrupt_signal) == 0);
+    }
     int status = 0;
     assert(waitpid(child, &status, 0) == child);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
-}
-
-static std::string archive_member(const fs::path& archive, const std::string& member) {
-    int descriptors[2];
-    assert(pipe(descriptors) == 0);
-    const pid_t child = fork();
-    assert(child >= 0);
-    if (child == 0) {
-        close(descriptors[0]);
-        assert(dup2(descriptors[1], STDOUT_FILENO) >= 0);
-        close(descriptors[1]);
-        execlp("bsdtar", "bsdtar", "-xOf", archive.c_str(), member.c_str(),
-               static_cast<char*>(nullptr));
-        _exit(126);
-    }
-    close(descriptors[1]);
-    std::string output;
-    std::array<char, 4096> buffer{};
-    for (ssize_t count; (count = read(descriptors[0], buffer.data(), buffer.size())) > 0;)
-        output.append(buffer.data(), static_cast<size_t>(count));
-    close(descriptors[0]);
-    int status = 0;
-    assert(waitpid(child, &status, 0) == child);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    return output;
 }
 
 int main() {
@@ -68,6 +76,7 @@ int main() {
     const fs::path config = base / "pacman.conf";
     fs::create_directories(root);
     fs::create_directories(db);
+    fs::create_directories(base / "hooks");
     fs::create_directories(package_dir / "usr/share/pacmkr-cli-test");
     std::ofstream(package_dir / "usr/share/pacmkr-cli-test/owned") << "cli\n";
     std::ofstream metadata(package_dir / ".PKGINFO");
@@ -78,15 +87,31 @@ int main() {
     conf << "[options]\nRootDir = " << root.string() << "\nDBPath = " << db.string()
          << "\nCacheDir = " << (base / "cache").string() << "\nLogFile = " << (base / "pacman.log").string()
          << "\nGPGDir = " << (base / "gnupg").string() << "\nSigLevel = Never\nLocalFileSigLevel = Never\n";
+    conf << "HookDir = " << (base / "hooks").string() << "\n";
     conf.close();
 
     auto archive = pacmkr::package::Package::make("pacmkr-cli-test", "1.0-1", "any", base);
     archive.create_archive(package_dir);
-    pacmkr::alpm::init(root.string(), db.string(), config.string());
-    assert(pacmkr::alpm::install_files({archive.dest.string()}, true) == 0);
-    pacmkr::alpm::shutdown();
+    // --config's argument must not be mistaken for a package archive.
+    assert(run(config, base / "xdg", {"-U", "--noconfirm", "--", archive.dest.string()}) == 0);
 
     assert(run(config, base / "xdg", {"-Q", "pacmkr-cli-test"}) == 0);
+
+    // Search flags can appear before the query; separate query words must be
+    // combined. Seed discovery metadata so this regression needs no network.
+    fs::create_directories(base / "xdg/pacmkr");
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    std::ofstream(base / "xdg/pacmkr/aur-cache.json") << nlohmann::json{
+        {"packages", {{"needle", {{"Name", "needle"}, {"Version", "1"},
+                                  {"Description", "needle viewer"}}}}},
+        {"checked", nlohmann::json::object()}, {"search_index_complete", true},
+        {"search_checked", {{"needle", now}, {"viewer", now}}}};
+    assert(run(config, base / "xdg", {"-Ss", "--json", "--limit", "1", "needle", "viewer"},
+               base / "search-output") == 0);
+    const auto search = nlohmann::json::parse(read_text(base / "search-output"));
+    assert(search.at("query") == "needle viewer");
+    assert(search.at("results").size() == 1 && search.at("results")[0].at("name") == "needle");
     assert(run(config, base / "xdg", {"-Qo", "/usr/share/pacmkr-cli-test/owned"}) == 0);
     assert(run(config, base / "xdg", {"-T", "pacmkr-cli-test"}) == 0);
     assert(run(config, base / "xdg", {"-T", "definitely-missing>=1"}) == 127);
@@ -97,80 +122,134 @@ int main() {
     assert(run(config, base / "xdg", {"-Qlp", archive.dest.string()}) == 0);
     assert(run(config, base / "xdg", {"-Qp", (base / "not-here.pkg.tar").string()}) == 1);
 
-    // Native split-package build: package_*() metadata must be captured after
-    // each function, and build environment overrides must reach every phase.
-    const fs::path build_dir = base / "native-split-build";
-    fs::create_directories(build_dir);
-    std::ofstream(build_dir / "first.install") << "post_install() { :; }\n";
-    std::ofstream(build_dir / "second.changelog") << "native split changelog\n";
-    std::ofstream(build_dir / "PKGBUILD") << R"PKGBUILD(
-pkgbase=pacmkr-native-split
-pkgname=(pacmkr-native-first pacmkr-native-second)
-pkgver=2.0
-pkgrel=3
-pkgdesc='global description'
-arch=('any')
-license=('MIT')
-source=()
-sha256sums=()
-
-check() {
-    [[ $PACMKR_TEST_FLAG == works ]]
-}
-package_pacmkr-native-first() {
-    [[ $pkgname == pacmkr-native-first ]]
-    pkgdesc='first split package'
-    depends=('glibc')
-    install=first.install
-    install -Dm644 /dev/null "$pkgdir/usr/share/pacmkr-native/first"
-}
-package_pacmkr-native-second() {
-    [[ $pkgname == pacmkr-native-second ]]
-    pkgdesc='second split package'
-    depends=('pacmkr-native-first=2.0-3')
-    changelog=second.changelog
-    install -Dm644 /dev/null "$pkgdir/usr/share/pacmkr-native/second"
-}
-)PKGBUILD";
-    const std::vector<std::string> native_build_arguments{
-        "--build", "--dir", build_dir.string(), "--check", "--skipchecksums",
-        "--lto=no", "--mold=no", "--graphite=no", "--polly=no", "--",
-        "PACMKR_TEST_FLAG=works"};
-    assert(run(config, base / "xdg", native_build_arguments) == 0);
-
-    const auto first_archive = build_dir / "pacmkr-native-first-2.0-3-any.pkg.tar.zst";
-    const auto second_archive = build_dir / "pacmkr-native-second-2.0-3-any.pkg.tar.zst";
-    assert(fs::is_regular_file(first_archive));
-    assert(fs::is_regular_file(second_archive));
-    std::ifstream first_bytes_input(first_archive, std::ios::binary);
-    const std::string first_bytes((std::istreambuf_iterator<char>(first_bytes_input)), {});
-    assert(run(config, base / "xdg", native_build_arguments) == 0);
-    std::ifstream rebuilt_bytes_input(first_archive, std::ios::binary);
-    const std::string rebuilt_bytes((std::istreambuf_iterator<char>(rebuilt_bytes_input)), {});
-    assert(first_bytes == rebuilt_bytes);
-    assert(fs::is_regular_file(build_dir / "pkg/.CHANGELOG"));
-    pacmkr::alpm::init(root.string(), db.string(), config.string());
-    const auto first_split = pacmkr::alpm::load_package_file(first_archive.string());
-    const auto second_split = pacmkr::alpm::load_package_file(second_archive.string());
-    assert(first_split.desc == "first split package");
-    assert((first_split.depends == std::vector<std::string>{"glibc"}));
-    assert(second_split.desc == "second split package");
-    assert((second_split.depends ==
-            std::vector<std::string>{"pacmkr-native-first=2.0-3"}));
-    pacmkr::alpm::shutdown();
-    assert(archive_member(first_archive, ".INSTALL").find("post_install") !=
-           std::string::npos);
-    assert(archive_member(second_archive, ".CHANGELOG") == "native split changelog\n");
-    assert(archive_member(first_archive, ".BUILDINFO").find("buildtool = pacmkr\n") !=
-           std::string::npos);
-    assert(!archive_member(first_archive, ".MTREE").empty());
-
     assert(run(config, base / "xdg", {"-Sc", "--noconfirm"}) == 0);
     assert(run(config, base / "xdg", {"-Sw", "--noconfirm"}) == 1);   // no targets
     assert(run(config, base / "xdg", {"-Suw", "--noconfirm"}) == 0);  // nothing pending
+    assert(run(config, base / "xdg", {"--native-repo-upgrade", "-Su", "--noconfirm"}) == 0);
+    assert(run(config, base / "xdg", {"--native-repo-install", "-S", "definitely-missing"},
+               base / "native-missing") == 1);
+    assert(read_text(base / "native-missing").find("not found") != std::string::npos);
     assert(run(config, base / "xdg", {"-R", "--noconfirm", "pacmkr-cli-test"}) == 0);
     assert(run(config, base / "xdg", {"-Q", "pacmkr-cli-test"}) == 1);
 
+    // A fake tool tests our output capture and exit handling, independent of
+    // makepkg's build policy, host configuration, or root restrictions.
+    const auto tools = base / "tools";
+    const auto build_dir = base / "build";
+    fs::create_directories(tools);
+    fs::create_directories(build_dir);
+    std::ofstream(build_dir / "PKGBUILD") <<
+        "pkgname=pacmkr-log-test\npkgver=1\npkgrel=1\narch=('any')\n"
+        "package() { :; }\n";
+    std::ofstream(tools / "makepkg") <<
+        "#!/bin/sh\n"
+        "for arg in \"$@\"; do\n"
+        "  [ \"$arg\" != '-i' ] || exit 99\n"
+        "  [ \"$arg\" != '--mflags' ] || exit 98\n"
+        "  if [ \"$arg\" = '--packagelist' ]; then\n"
+        "    [ -z \"$PACMKR_TEST_ARCHIVE\" ] || printf '%s\\n' \"$PACMKR_TEST_ARCHIVE\"\n"
+        "    exit 0\n"
+        "  fi\ndone\n"
+        "if [ -n \"$PACMKR_TEST_CANCEL_FILE\" ] && [ ! -f \"$PACMKR_TEST_CANCEL_FILE.release\" ]; then\n"
+        "  trap '' INT TERM\n"
+        "  sleep 60 &\n"
+        "  printf '%s %s\\n' \"$$\" \"$!\" > \"$PACMKR_TEST_CANCEL_FILE\"\n"
+        "  wait\n"
+        "fi\n"
+        "printf 'compiler output\\n'\n"
+        "printf 'compiler diagnostic\\n' >&2\n"
+        "printf 'last partial line'\nexit \"${PACMKR_TEST_EXIT:-0}\"\n";
+    fs::permissions(tools / "makepkg", fs::perms::owner_all);
+    const std::string old_path = std::getenv("PATH") ? std::getenv("PATH") : "";
+    const auto test_path = tools.string() + ":" + old_path;
+    assert(setenv("PATH", test_path.c_str(), 1) == 0);
+    for (const int exit_code : {0, 7}) {
+        const auto capture = base / ("output-" + std::to_string(exit_code));
+        assert(run(config, base / "xdg", {"--build", "--dir", build_dir.string(),
+                   "--lto=no", "--mold=no", "--graphite=no", "--polly=no", "--",
+                   "PACMKR_TEST_EXIT=" + std::to_string(exit_code)}, capture) == exit_code);
+        const auto text = read_text(capture);
+        const auto compiler_output = text.find("compiler output\n");
+        const auto compiler_diagnostic = text.find("compiler diagnostic\n", compiler_output);
+        assert(compiler_output != std::string::npos && compiler_diagnostic != std::string::npos);
+        assert(text.find("last partial line\n", compiler_diagnostic) != std::string::npos);
+        assert(text.find("makepkg.log") != std::string::npos);
+        assert(text.find('\033') == std::string::npos);
+        assert(text.find(exit_code ? "Build failed for pacmkr-log-test (exit 7)" :
+                                    "Built pacmkr-log-test in ") != std::string::npos);
+    }
+    assert(setenv("PATH", old_path.c_str(), 1) == 0);
+    std::size_t log_count = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(base / "xdg/pacmkr/logs")) {
+        if (entry.path().filename() != "makepkg.log") continue;
+        ++log_count;
+        assert(read_text(entry.path()) == "compiler output\ncompiler diagnostic\nlast partial line");
+    }
+    assert(log_count == 2);  // Rapid successive builds must not overwrite logs.
+
+    // Archive discovery must honor the exact package list, including paths
+    // with spaces and compression suffixes other than .zst. Unrelated archives
+    // in the build directory must never be picked up by directory scanning.
+    const auto output_dir = base / "custom package destination";
+    fs::create_directories(output_dir);
+    const auto output_archive = output_dir / "package.pkg.tar.xz";
+    fs::copy_file(archive.dest, output_archive);
+    std::ofstream(build_dir / "unrelated.pkg.tar.zst") << "not an install target";
+    assert(setenv("PATH", test_path.c_str(), 1) == 0);
+    const std::vector<std::string> install_arguments{
+        "--build", "--install", "--noconfirm", "--dir", build_dir.string(),
+        "--lto=no", "--mold=no", "--graphite=no", "--polly=no", "--",
+        "PACMKR_TEST_ARCHIVE=" + output_archive.string()};
+    assert(run(config, base / "xdg", install_arguments, base / "install-output") == 0);
+    assert(run(config, base / "xdg", {"-Q", "pacmkr-cli-test"}) == 0);
+    assert(run(config, base / "xdg", {"-R", "--noconfirm", "pacmkr-cli-test"}) == 0);
+    fs::remove(output_archive);
+    assert(run(config, base / "xdg", install_arguments, base / "missing-output") == 1);
+    assert(run(config, base / "xdg", {"-Q", "pacmkr-cli-test"}) == 1);
+    assert(read_text(base / "missing-output").find("missing built archive") != std::string::npos);
+    assert(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+    for (const auto signal : {SIGINT, SIGTERM}) {
+        const auto ready = base / ("cancel-ready-" + std::to_string(signal));
+        assert(run(config, base / "xdg", {"--build", "--dir", build_dir.string(),
+                   "--lto=no", "--mold=no", "--graphite=no", "--polly=no", "--",
+                   "PACMKR_TEST_CANCEL_FILE=" + ready.string()}, base / "cancel-output", ready, signal) == 128 + signal);
+        pid_t makepkg_pid{}, compiler_pid{};
+        std::ifstream(ready) >> makepkg_pid >> compiler_pid;
+        assert(makepkg_pid > 0 && compiler_pid > 0);
+        for (const auto pid : {makepkg_pid, compiler_pid}) {
+            int status{};
+            assert(waitpid(pid, &status, 0) == pid);
+            assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+            assert(kill(pid, 0) == -1 && errno == ESRCH);
+        }
+    }
+    // Local checkpoints restore a custom build-script path, build-only intent,
+    // effective options and the original isolated database after cancellation.
+    fs::copy_file(archive.dest, output_archive);
+    const auto custom_recipe = build_dir / "custom.PKGBUILD";
+    fs::copy_file(build_dir / "PKGBUILD", custom_recipe);
+    const auto progress = base / "local-checkpoint.json";
+    const auto ready = base / "checkpoint-ready";
+    assert(run(config, base / "xdg", {"--build", "--checkpoint", progress.string(),
+        "--dir", build_dir.string(), "-p", "custom.PKGBUILD", "--lto=no", "--mold=no",
+        "--graphite=no", "--polly=no", "--", "PACMKR_TEST_CANCEL_FILE=" + ready.string(),
+        "PACMKR_TEST_ARCHIVE=" + output_archive.string()}, base / "checkpoint-output", ready, SIGINT) == 130);
+    {
+        pid_t makepkg_pid{}, compiler_pid{};
+        std::ifstream(ready) >> makepkg_pid >> compiler_pid;
+        for (const auto pid : {makepkg_pid, compiler_pid}) {
+            int status{};
+            assert(pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
+        }
+    }
+    std::ofstream(ready.string() + ".release") << "resume may finish\n";
+    // --resume is intentionally used without --config or build arguments.
+    const auto resumed = run(config, base / "xdg", {"--resume", progress.string()}, base / "resume-output");
+    if (resumed != 0) std::cerr << read_text(base / "resume-output");
+    assert(resumed == 0);
+    assert(run(config, base / "xdg", {"-Q", "pacmkr-cli-test"}) == 1);
+    assert(setenv("PATH", old_path.c_str(), 1) == 0);
+
     fs::remove_all(base);
-    std::cout << "isolated native CLI operations passed\n";
+    std::cout << "isolated CLI operations passed\n";
 }

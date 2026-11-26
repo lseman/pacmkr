@@ -1,6 +1,9 @@
 #include <cassert>
 #include <iostream>
 #include <string>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 
 #include "pacmkr/core/optimize.h"
 
@@ -56,5 +59,25 @@ int main() {
     test_flags_extend_configured_baseline();
     test_auto_mode_resolves_to_available_tools();
     test_compiler_specific_optimizers();
+    {
+        namespace fs = std::filesystem;
+        char pattern[] = "/tmp/pacmkr-opt-root-XXXXXX";
+        const auto directory = mkdtemp(pattern);
+        assert(directory);
+        const fs::path root = directory;
+        fs::create_directories(root / "root/usr/bin");
+        // An absolute symlink is rooted in the build image, even though the
+        // host /usr/bin/bash exists and is executable.
+        fs::create_symlink("/usr/bin/bash", root / "root/usr/bin/gcc");
+        pacmkr::cli::Cli options;
+        options.chroot = root; options.cc = pacmkr::cli::Compiler::Gcc;
+        auto missing = pacmkr::optimize::OptConfig::from_cli(options);
+        assert(!missing.graphite && !missing.lto && !missing.mold);
+        std::ofstream(root / "root/usr/bin/bash") << "fixture compiler";
+        fs::permissions(root / "root/usr/bin/bash", fs::perms::owner_all);
+        const auto available = pacmkr::optimize::OptConfig::from_cli(options);
+        assert(available.graphite && available.lto && !available.mold);
+        fs::remove_all(root);
+    }
     std::cout << "All optimization tests passed.\n";
 }

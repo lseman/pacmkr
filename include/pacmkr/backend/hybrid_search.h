@@ -15,7 +15,7 @@ struct Result {
     std::string version;
     std::optional<std::string> desc;
     std::string origin_db;      // For repos: "core", "extra", etc.
-    double relevance_score{0.0}; // Fuzzy match score (0.0 to 1.5+)
+    double relevance_score{0.0}; // BM25 search relevance score
     unsigned int numvotes{0};    // For AUR packages
     double popularity{0.0};      // For AUR packages
 };

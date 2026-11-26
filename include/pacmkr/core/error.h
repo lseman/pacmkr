@@ -35,6 +35,15 @@ namespace pacmkr {
 class error : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
+    virtual int exit_code() const noexcept { return 1; }
+};
+
+class cancelled_error : public error {
+public:
+    explicit cancelled_error(int status) : error("Operation interrupted"), status_(status) {}
+    int exit_code() const noexcept override { return status_; }
+private:
+    int status_;
 };
 
 /// PKGBUILD parsing failure.
@@ -71,7 +80,7 @@ public:
           cmd_(std::move(cmd)), exit_code_(exit_code) {}
 
     const char* command() const noexcept { return cmd_.c_str(); }
-    int exit_code() const noexcept { return exit_code_; }
+    int exit_code() const noexcept override { return exit_code_; }
 
 private:
     std::string cmd_;

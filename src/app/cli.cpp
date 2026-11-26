@@ -1,5 +1,6 @@
 #include "pacmkr/app/cli.h"
 #include "pacmkr/core/error.h"
+#include "pacmkr/core/dependency.h"
 
 #include <algorithm>
 #include <iostream>
@@ -101,6 +102,8 @@ void set_bool(Cli& cli, const std::string& flag, bool val) {
     else if (flag == "cleanbuild")       cli.cleanbuild = val;
     else if (flag == "clean")            cli.clean = val;
     else if (flag == "force")            cli.force = val;
+    else if (flag == "rebuild")          cli.force = val;
+    else if (flag == "reuse")            cli.reuse = val;
     else if (flag == "install")          cli.install = val;
     else if (flag == "noarchive")        cli.noarchive = val;
     else if (flag == "geninteg")         cli.geninteg = val;
@@ -166,6 +169,14 @@ constexpr OptDef opts[] = {
     {"--cleanbuild", "-C", false},
     {"--clean", nullptr, false},
     {"--force", nullptr, false},
+    {"--rebuild", nullptr, false},
+    {"--reuse", nullptr, false},
+    {"--checkpoint", nullptr, true},
+    {"--resume", nullptr, true},
+    {"--chroot", nullptr, true},
+    {"--chroot-package", nullptr, true},
+    {"--build-jobs", nullptr, true},
+    {"--fetch-jobs", nullptr, true},
     {"--install", nullptr, false},
     {"--noarchive", nullptr, false},
     {"--geninteg", nullptr, false},
@@ -203,6 +214,7 @@ constexpr OptDef opts[] = {
     // AUR integration
     {"--aur", nullptr, false},
     {"--aur-deps", nullptr, false},
+    {"--provider", nullptr, true},
     {"--noreview", nullptr, false},
     {"--search", nullptr, true},
     {"--limit", nullptr, true},
@@ -497,6 +509,16 @@ Cli parse(int argc, char* argv[]) {
 
                     std::string lf(def.long_flag + 2);
                     if (lf == "packagefile") cli.packagefile = value;
+                    else if (lf == "checkpoint" || lf == "resume") {
+                        if (value.empty()) throw opt_error("--" + lf + " requires a file path");
+                        (lf == "checkpoint" ? cli.checkpoint : cli.resume) = std::filesystem::absolute(value).lexically_normal();
+                    }
+                    else if (lf == "chroot" || lf == "chroot-package") {
+                        if (value.empty()) throw opt_error("--" + lf + " requires a path");
+                        const auto path = std::filesystem::absolute(value).lexically_normal();
+                        if (lf == "chroot") cli.chroot = path;
+                        else cli.chroot_packages.push_back(path.string());
+                    }
                     else if (lf == "key")    cli.key = value;
                     else if (lf == "dir")    cli.dir = value;
                     else if (lf == "graphite") cli.graphite = parse_opt_mode(value);
@@ -509,6 +531,32 @@ Cli parse(int argc, char* argv[]) {
                     else if (lf == "ignoregroup") cli.ignoregroup.push_back(value);
                     else if (lf == "overwrite") cli.overwrite.push_back(value);
                     else if (lf == "search") cli.search = value;
+                    else if (lf == "provider") {
+                        const auto separator = value.rfind('=');
+                        const auto valid_name = [](const std::string& name) {
+                            return !name.empty() && name.front() != '-' && name.front() != '.' &&
+                                std::all_of(name.begin(), name.end(), [](unsigned char c) {
+                                    return std::isalnum(c) || c == '@' || c == '.' || c == '_' || c == '+' || c == '-';
+                                });
+                        };
+                        if (separator == std::string::npos || !dependency::parse(value.substr(0, separator)) ||
+                            !valid_name(value.substr(separator + 1)))
+                            throw opt_error("--provider requires DEPENDENCY=PACKAGE");
+                        const auto name = value.substr(0, separator), package = value.substr(separator + 1);
+                        const auto [selected, inserted] = cli.provider_choices.emplace(name, package);
+                        if (!inserted && selected->second != package)
+                            throw opt_error("Conflicting providers selected for " + name);
+                    }
+                    else if (lf == "build-jobs" || lf == "fetch-jobs") {
+                        unsigned long jobs{};
+                        std::size_t end{};
+                        try { jobs = std::stoul(value, &end); }
+                        catch (const std::exception&) { throw opt_error("Invalid job count: " + value); }
+                        if (end != value.size() || jobs == 0 || jobs > 64)
+                            throw opt_error("Job count must be between 1 and 64");
+                        if (lf == "build-jobs") cli.build_jobs = static_cast<unsigned int>(jobs);
+                        else cli.fetch_jobs = static_cast<unsigned int>(jobs);
+                    }
                     else if (lf == "limit")  {
                         try {
                             const auto parsed = std::stoul(value);
@@ -565,6 +613,18 @@ Cli parse(int argc, char* argv[]) {
     }
 
     cli.packages = std::move(packages);
+    if (!cli.checkpoint.empty() && !cli.resume.empty()) throw opt_error("--checkpoint and --resume are mutually exclusive");
+    if (!cli.chroot_packages.empty() && cli.chroot.empty()) throw opt_error("--chroot-package requires --chroot");
+    if (!cli.chroot.empty() && (cli.nobuild || cli.noarchive || cli.verifysource || cli.noextract || cli.noprepare || cli.repackage))
+        throw opt_error("--chroot requires complete builds with extraction and preparation");
+    if (!cli.checkpoint.empty()) {
+        if (!cli.build_local && !cli.aur && cli.operation != Cli::Op::Sync)
+            throw opt_error("--checkpoint requires a local or AUR build workflow");
+        if (cli.dry_run || cli.sync_search || cli.sync_info || cli.sync_list || cli.sync_groups || cli.sync_download || cli.sync_clean)
+            throw opt_error("--checkpoint requires an executing build workflow");
+        if (cli.nobuild || cli.noarchive || cli.verifysource || cli.noextract || cli.noprepare || cli.repackage)
+            throw opt_error("--checkpoint requires complete builds with extraction and preparation");
+    }
     return cli;
 }
 
@@ -621,6 +681,7 @@ void print_help() {
         "AUR Integration:\n"
         "      --aur                 Build package from AUR\n"
         "      --aur-deps            Auto-resolve and build AUR dependencies\n"
+        "      --provider DEP=PKG    Select an AUR provider explicitly (repeatable)\n"
         "      --noreview            Explicitly skip review of AUR file changes\n"
         "      --search QUERY        Search AUR packages\n"
         "      --limit N             Limit search results (default: 10)\n"
@@ -631,6 +692,14 @@ void print_help() {
         "  -B, --build               Build PKGBUILD in current directory\n"
         "\n"
         "Build Options:\n"
+        "      --reuse               Reuse validated non-VCS build archives\n"
+        "      --checkpoint FILE     Save build-plan progress for validated resume\n"
+        "      --resume FILE         Continue a saved plan with its original options\n"
+        "      --chroot DIR          Build in clean Arch devtools copies of DIR/root\n"
+        "      --chroot-package FILE Add an archive to the build chroot (repeatable)\n"
+        "      --rebuild             Force a build even with a reusable archive\n"
+        "      --build-jobs N        Maximum package builds (1–64, default 4)\n"
+        "      --fetch-jobs N        Maximum AUR Git fetches (1–64, default 4)\n"
         "      --mflags FLAGS        Set build-tool parallelism (e.g., --mflags=\"-j8\")\n"
         "      --nodevel             Skip dev/-git packages in upgrades\n"
         "      --devel               Include dev/-git packages in upgrades\n"

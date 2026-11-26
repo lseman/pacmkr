@@ -1,117 +1,98 @@
 #include "pacmkr/backend/hybrid_search.h"
 #include "pacmkr/backend/alpm.h"
 #include "pacmkr/backend/aur_cache.h"
-#include "pacmkr/core/fuzzy_search.h"
+#include "pacmkr/core/bm25_search.h"
 
 #include <algorithm>
-#include <vector>
-#include <utility>
+#include <cctype>
+#include <limits>
+#include <cstdlib>
+#include <filesystem>
+#include <future>
+#include <unistd.h>
 
 namespace pacmkr::hybrid_search {
 
-namespace {
+std::vector<Result> search(const std::string& query, unsigned int limit) {
+    if (limit == 0 || bm25::tokenize(query).empty()) return {};
 
-/// Score a single result (repo or AUR) by relevance to query.
-double score_result(const std::string& query, const std::string& name, 
-                    const std::optional<std::string>& desc) {
-    // Build text from name and description
-    std::string text = name;
-    if (desc.has_value() && !desc->empty()) {
-        text += " " + *desc;
+    const auto candidate_limit = limit > std::numeric_limits<unsigned int>::max() / 2
+        ? limit : limit * 2;
+    // AUR discovery/index work is independent of libalpm. Keep all database
+    // access on the caller's thread while one owned task searches the AUR.
+    // The future also joins on exception paths before cache state can escape.
+    auto aur_task = std::async(std::launch::async, [query, candidate_limit] {
+        return aur_cache::search(query, candidate_limit);
+    });
+    // Retrieve all repository documents so fuzzy and multi-word matches are
+    // still considered, rather than pruning them through substring matching.
+    const auto repo_packages = alpm::get_sync_search_packages();
+
+    std::vector<bm25::Index::Item> repo_documents;
+    repo_documents.reserve(repo_packages.size());
+    for (const auto& pkg : repo_packages) repo_documents.emplace_back(pkg.name, pkg.desc);
+    const auto signature = bm25::Index::fingerprint(repo_documents);
+    static std::optional<bm25::Index> repo_index;
+    static std::uint64_t indexed_signature{};
+    if (!repo_index || indexed_signature != signature) {
+        const auto cache = [] {
+            if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) return std::filesystem::path(xdg);
+            if (const char* home = std::getenv("HOME"); home && *home) return std::filesystem::path(home) / ".cache";
+            return std::filesystem::temp_directory_path() / ("pacmkr-" + std::to_string(getuid()));
+        }();
+        const auto path = cache / "pacmkr/repo-search.index";
+        repo_index = bm25::Index::load(path, signature);
+        if (!repo_index) {
+            repo_index.emplace(repo_documents);
+            repo_index->save(path, signature);
+        }
+        indexed_signature = signature;
     }
-    
-    auto score = fuzzy::score_match(query, text);
-    return score.score;
-}
+    const auto repo_matches = repo_index->search(query, candidate_limit);
+    const auto aur_packages = aur_task.get();
 
-/// Convert alpm::Package to hybrid search result.
-Result make_repo_result(const alpm::Package& pkg, double relevance) {
-    Result r{};
-    r.source = Source::Repository;
-    r.name = pkg.name;
-    r.version = pkg.version;
-    r.desc = pkg.desc.empty() ? std::nullopt : std::optional<std::string>(pkg.desc);
-    r.origin_db = pkg.origin_db;
-    r.relevance_score = relevance;
-    return r;
-}
+    std::vector<Result> candidates;
+    std::vector<std::pair<std::string, std::string>> documents;
+    for (const auto& match : repo_matches) {
+        const auto& pkg = repo_packages[match.index];
+        candidates.push_back({Source::Repository, pkg.name, pkg.version,
+                              pkg.desc.empty() ? std::nullopt : std::optional(pkg.desc),
+                              pkg.origin_db});
+        documents.emplace_back(pkg.name, pkg.desc);
+    }
+    for (const auto& pkg : aur_packages) {
+        candidates.push_back({Source::AUR, pkg.name, pkg.version,
+                              pkg.desc.empty() ? std::nullopt : std::optional(pkg.desc),
+                              "aur", 0.0, pkg.numvotes, pkg.popularity});
+        documents.emplace_back(pkg.name, pkg.desc);
+    }
 
-/// Convert aur_cache::SearchResult to hybrid search result.
-Result make_aur_result(const aur_cache::SearchResult& sr, double relevance) {
-    Result r{};
-    r.source = Source::AUR;
-    r.name = sr.name;
-    r.version = "";  // AUR cache doesn't store version in SearchResult
-    r.desc = sr.desc.empty() ? std::nullopt : std::optional<std::string>(sr.desc);
-    r.origin_db = "aur";
-    r.relevance_score = relevance;
-    r.numvotes = sr.numvotes;
-    r.popularity = sr.popularity;
-    return r;
-}
-
-} // anonymous
-
-std::vector<Result> search(
-    const std::string& query,
-    unsigned int limit) {
-    
-    if (query.empty()) return {};
-    
-    // Search repositories
-    auto repo_pkgs = alpm::search_sync(query);
-    
-    // Search AUR cache
-    auto aur_results = aur_cache::search(query, limit * 2);
-    
+    // Re-score both sources in the same corpus so their scores are comparable.
+    const auto ranked = bm25::search(query, documents, std::numeric_limits<unsigned int>::max());
     std::vector<Result> results;
-    results.reserve(repo_pkgs.size() + aur_results.size());
-    
-    // Score and convert repo results
-    for (auto& pkg : repo_pkgs) {
-        double score = score_result(query, pkg.name, pkg.desc.empty() ? std::nullopt : std::optional<std::string>(pkg.desc));
-        if (score >= 0.4) {  // Minimum relevance threshold
-            results.push_back(make_repo_result(pkg, score));
-        }
+    for (const auto& match : ranked) {
+        auto result = std::move(candidates[match.index]);
+        result.relevance_score = match.score;
+        results.push_back(std::move(result));
     }
-    
-    // Score and convert AUR results
-    for (auto& sr : aur_results) {
-        double score = score_result(query, sr.name, sr.desc.empty() ? std::nullopt : std::optional<std::string>(sr.desc));
-        if (score >= 0.4) {  // Minimum relevance threshold
-            results.push_back(make_aur_result(sr, score));
-        }
-    }
-    
-    // Sort by relevance score (primary), then by source priority (repo first for same score),
-    // then by popularity/votes for AUR packages
-    std::sort(results.begin(), results.end(),
-              [](const Result& a, const Result& b) {
-                  if (a.relevance_score != b.relevance_score)
-                      return a.relevance_score > b.relevance_score;
-                  
-                  // Same relevance: prefer repository matches
-                  if (a.source != b.source) {
-                      if (a.source == Source::Repository) return true;
-                      return false;
-                  }
-                  
-                  // Same source and relevance: sort by popularity/votes for AUR
-                  if (a.source == Source::AUR) {
-                      if (a.popularity != b.popularity)
-                          return a.popularity > b.popularity;
-                      return a.numvotes > b.numvotes;
-                  }
-                  
-                  // Same source and relevance: sort by name for repos
-                  return a.name < b.name;
-              });
-    
-    // Limit results
-    if (results.size() > limit) {
-        results.resize(limit);
-    }
-    
+    std::string normalized = query;
+    for (auto& c : normalized) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const auto exact = [&](const std::string& name) {
+        if (name.size() != normalized.size()) return false;
+        return std::equal(name.begin(), name.end(), normalized.begin(), [](unsigned char a, char b) {
+            return std::tolower(a) == b;
+        });
+    };
+    std::sort(results.begin(), results.end(), [&](const Result& a, const Result& b) {
+        if (exact(a.name) != exact(b.name)) return exact(a.name);
+        if (a.relevance_score != b.relevance_score) return a.relevance_score > b.relevance_score;
+        if (a.source != b.source) return a.source == Source::Repository;
+        if (a.popularity != b.popularity) return a.popularity > b.popularity;
+        if (a.numvotes != b.numvotes) return a.numvotes > b.numvotes;
+        if (a.name != b.name) return a.name < b.name;
+        return a.origin_db < b.origin_db;
+    });
+    if (results.size() > limit) results.resize(limit);
     return results;
 }
 

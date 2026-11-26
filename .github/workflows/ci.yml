@@ -49,4 +49,10 @@ jobs:
         run: cmake --build build --parallel 2
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure --exclude-regex cli_integration
+        run: |
+          build/test_build_pipeline
+          useradd --create-home pacmkr-test
+          chown -R pacmkr-test:pacmkr-test "$GITHUB_WORKSPACE"
+          runuser -u pacmkr-test -- env \
+            ASAN_OPTIONS="$ASAN_OPTIONS" UBSAN_OPTIONS="$UBSAN_OPTIONS" \
+            ctest --test-dir build --output-on-failure

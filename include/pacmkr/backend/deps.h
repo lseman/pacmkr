@@ -6,6 +6,7 @@
 #include <optional>
 #include <future>
 #include <filesystem>
+#include <functional>
 
 #include "pacmkr/backend/aur.h"
 
@@ -49,6 +50,10 @@ struct DepGraph {
 
     // Parallel build support
     std::vector<BuildGroup> parallel_groups;    // Groups of packages that can build in parallel
+    std::map<std::string, std::string> targets; // requested root expression -> actual package name
+    // Raw dependency expression -> selected AUR package name; a bare-name
+    // alias is also present when all constraints use the same provider.
+    std::map<std::string, std::string> providers;
 
     int aur_count() const { return static_cast<int>(build_order.size()); }
     void print_plan(const std::vector<std::string>& roots) const;
@@ -58,11 +63,21 @@ struct DepGraph {
 /// Returns: -1 if a < b, 0 if a == b, 1 if a > b
 int compare_versions(const std::string& a, const std::string& b);
 
+bool satisfies(const aur::AurPackageInfo& package, const std::string& requirement);
+
+struct ProviderPolicy {
+    std::map<std::string, std::string> choices;
+    std::function<std::string(const std::string&, const std::vector<aur::AurPackageInfo>&)> select;
+    std::function<std::optional<std::string>(const std::string&)> installed;
+    std::function<std::optional<std::string>(const std::string&)> official;
+};
+
 /// Resolve all dependencies for root packages.
 DepGraph resolve(const std::vector<std::string>& roots,
                  bool include_makedeps = true,
                  bool include_checkdeps = true,
-                 bool include_optdeps = false);
+                 bool include_optdeps = false,
+                 const ProviderPolicy& policy = {});
 
 /// Detect installed AUR packages that have updates available.
 struct OutOfDatePkg {
@@ -70,9 +85,15 @@ struct OutOfDatePkg {
     std::string installed_version;
     std::string aur_version;
     std::string desc;
+    std::string maintainer{};                         // current AUR maintainer ("" if unknown)
+    std::optional<std::string> previous_maintainer{}; // set when it differs from the trusted one
 };
 
 std::vector<OutOfDatePkg> detect_out_of_date();
+
+/// Remember the current maintainers of the given packages as trusted.
+/// Call after an upgrade succeeded so a warning is not lost if the user aborts.
+void commit_maintainers(const std::vector<OutOfDatePkg>& packages);
 
 /// Begin an out-of-date detection: the libalpm reads run synchronously (so the
 /// caller may safely start a transaction afterwards), while the AUR network

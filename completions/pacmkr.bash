@@ -41,11 +41,11 @@ _pacmkr() {
         --nocheck --noprepare --cleanbuild --clean --force --install --noarchive
         --geninteg --skipchecksums --skipinteg --skippgpcheck --verifysource
         --allsource --sign --nosign --key --repackage --rmdeps --ignorearch
-        --dir --packagelist --printsrcinfo --holdver --mflags
+        --dir --packagelist --printsrcinfo --holdver --mflags --reuse --rebuild --build-jobs --fetch-jobs --checkpoint --resume --chroot --chroot-package
     '
     local opt_opts='--graphite --polly --lto --mold --cc'
     local aur_opts='
-        --aur --aur-deps --noreview --search --limit --aur-dir --refresh --no-deps-resolve
+        --aur --aur-deps --provider --noreview --search --limit --aur-dir --refresh --no-deps-resolve
         --getpkgbuild --list-foreign --orphans --nodevel --devel --cleanup
         --cleanup-age --sortby --answerclean --answerupgrade --pgpfetch --keepsrc
         --cleanafter
@@ -58,7 +58,7 @@ _pacmkr() {
 
     # Value-taking options: complete the argument, not a new flag.
     case $prev in
-        --config|--packagefile|-p|--dir|-D|--aur-dir|--key)
+        --config|--packagefile|-p|--dir|-D|--aur-dir|--key|--checkpoint|--resume|--chroot|--chroot-package)
             _filedir 2>/dev/null || COMPREPLY=( $(compgen -f -- "$cur") )
             return
             ;;
@@ -78,7 +78,7 @@ _pacmkr() {
             COMPREPLY=( $(compgen -W "$(_pacmkr_installed_pkgs)" -- "$cur") )
             return
             ;;
-        --limit|--cleanup-age|--overwrite|--mflags|--answerclean|--answerupgrade|--search)
+        --provider|--limit|--build-jobs|--fetch-jobs|--cleanup-age|--overwrite|--mflags|--answerclean|--answerupgrade|--search)
             return
             ;;
     esac

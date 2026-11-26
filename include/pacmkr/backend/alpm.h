@@ -5,11 +5,29 @@
 #include <optional>
 #include <functional>
 #include <cstddef>
+#include <memory>
 
 namespace pacmkr::alpm {
 
+/// Independent read-only metadata view of a prepared build root. Installed and
+/// repository satisfiers come from that root, leaving the host handle intact.
+class ReadOnlyDatabase {
+public:
+    explicit ReadOnlyDatabase(const std::string& root, const std::vector<std::string>& archives = {});
+    ~ReadOnlyDatabase();
+    ReadOnlyDatabase(const ReadOnlyDatabase&) = delete;
+    ReadOnlyDatabase& operator=(const ReadOnlyDatabase&) = delete;
+    std::optional<std::string> local_satisfier(const std::string& expression) const;
+    std::optional<std::string> sync_satisfier(const std::string& expression) const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 /// Whether the initialized handle targets the real system root.
 bool uses_system_root();
+/// Reopen the current configuration after a separate privileged transaction.
+void reload();
 
 /// A package as returned by libalpm.
 struct Package {
@@ -66,6 +84,16 @@ std::optional<Package> get_sync_package(const std::string& name);
 
 /// Search sync databases for packages matching query in name or description.
 std::vector<Package> search_sync(const std::string& query);
+
+/// Search corpus without package-info expansion or reverse-dependency scans.
+struct SearchPackage {
+    std::string name, version, desc, origin_db;
+};
+std::vector<SearchPackage> get_sync_search_packages();
+
+/// Stable installed name/version/architecture snapshot for build invalidation.
+/// Read in the parent before forking build workers.
+std::string build_environment_snapshot();
 
 /// List packages in a sync database (for -Sl).
 struct RepoPkg {

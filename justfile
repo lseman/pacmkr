@@ -1,6 +1,6 @@
 default: build
 
-# Configure and build the CLI and GTK GUI.
+# Configure and build the CLI tools.
 build *options:
     make build {{ options }}
 
@@ -24,9 +24,9 @@ install-user *options:
 clean *options:
     make clean {{ options }}
 
-# Build only the command-line application.
+# Build only the command-line applications.
 cli *options:
-    make build GUI=OFF {{ options }}
+    make build {{ options }}
 
 # Create a debug build.
 debug *options:

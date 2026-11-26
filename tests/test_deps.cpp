@@ -148,6 +148,14 @@ int main() {
     test_topological_sort_diamond();
     test_topological_sort_cycle_fails();
     test_parallel_stages_follow_dependencies();
+    // All external dependencies of every split member must be ready before
+    // its shared package base is built and installed. Internal edges vanish.
+    const auto grouped = pacmkr::dep_graph::schedule_grouped(
+        {{"front", {"core", "library"}}, {"core", {}}, {"library", {}}},
+        {{"front", "split-base"}, {"core", "split-base"}});
+    assert((grouped.order == std::vector<std::string>{"library", "split-base"}));
+    assert(grouped.stages.size() == 2);
+    assert(grouped.stages.back().packages == std::vector<std::string>{"split-base"});
     std::cout << "All deps tests passed.\n";
     return 0;
 }

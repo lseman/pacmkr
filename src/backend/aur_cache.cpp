@@ -1,11 +1,13 @@
 #include "pacmkr/backend/aur_cache.h"
 #include "pacmkr/core/error.h"
-#include "pacmkr/core/fuzzy_search.h"
+#include "pacmkr/core/bm25_search.h"
 #include "pacmkr/app/terminal.h"
 
+#include <zlib.h>
 #include <map>
 #include <httplib.h>
 #include <json.hpp>
+#include <sstream>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -13,12 +15,18 @@
 #include <iostream>
 #include <sstream>
 #include <cctype>
+#include <set>
+#include <unistd.h>
 
 namespace pacmkr::aur_cache {
 
 namespace {
 
 using json = nlohmann::json;
+
+static std::string api_origin() {
+    return aur_rpc::origin();
+}
 
 /// Path to the cache file.
 static std::filesystem::path get_cache_path() {
@@ -33,20 +41,124 @@ static std::filesystem::path get_cache_path() {
     }
     return base / ".cache" / "pacmkr" / "aur-cache.json";
 }
+/// Download and parse the AUR index file (packages.gz).
+/// The upstream index contains one package name per line. Also accept the
+/// older tab-separated fixture format used by existing caches.
+/// Keep names compact; retain metadata only from the legacy tab-separated form.
+struct NameIndex {
+    std::vector<std::string> names;
+    json metadata = json::object();
+};
 
-/// Fetch all AUR packages via the RPC API (full refresh).
-static json fetch_all_packages() {
-    static httplib::Client cli("https://aur.archlinux.org");
+static NameIndex fetch_index() {
+    httplib::Client cli(api_origin());
     cli.set_connection_timeout(std::chrono::seconds(10));
     cli.set_read_timeout(std::chrono::seconds(60));
 
-    auto res = cli.Get("/rpc?v=5&type=all");
+    auto res = cli.Get("/packages.gz");
     if (!res || res->status != 200) {
-        throw source_error("Failed to fetch AUR package list (HTTP " +
+        throw source_error("Failed to fetch AUR index (HTTP " +
                            std::to_string(res ? res->status : 0) + ")");
     }
 
-    return json::parse(res->body);
+    // Decompress gzipped content
+    z_stream strm{};
+    strm.avail_in = static_cast<unsigned int>(res->body.size());
+    strm.next_in = reinterpret_cast<Bytef*>(res->body.data());
+
+    // WBIT 31 = auto-detect zlib or gzip format
+    if (inflateInit2(&strm, 31 + 16) != Z_OK) {
+        throw source_error("Failed to initialize gzip decompression");
+    }
+
+    std::string decompressed;
+    char buf[65536];
+    strm.avail_out = sizeof(buf);
+    strm.next_out = reinterpret_cast<Bytef*>(buf);
+
+    for (;;) {
+        int ret = inflate(&strm, Z_SYNC_FLUSH);
+        size_t have = sizeof(buf) - strm.avail_out;
+        decompressed.append(buf, have);
+        if (decompressed.size() > 16 * 1024 * 1024) {
+            inflateEnd(&strm);
+            throw source_error("AUR names exceed 16 MiB");
+        }
+        if (ret == Z_STREAM_END) break;
+        if (ret != Z_OK) {
+            inflateEnd(&strm);
+            throw source_error("Gzip decompression failed");
+        }
+        strm.avail_out = sizeof(buf);
+        strm.next_out = reinterpret_cast<Bytef*>(buf);
+    }
+    inflateEnd(&strm);
+
+    // Parse index lines
+    NameIndex result;
+    std::istringstream stream(decompressed);
+    std::string line;
+    while (std::getline(stream, line)) {
+        // Skip empty lines and comments
+        if (line.empty() || line[0] == '#') continue;
+
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        const auto end_name = line.find('\t');
+        result.names.push_back(line.substr(0, end_name));
+
+        // Parse tab-separated fields
+        size_t pos = 0;
+        std::string name, version;
+        unsigned int votes = 0;
+        double popularity = 0.0;
+        unsigned long long outofdate = 0;
+
+        // Name
+        size_t tab = line.find('\t', pos);
+        if (tab == std::string::npos) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            continue;
+        }
+        name = line.substr(pos, tab - pos);
+        pos = tab + 1;
+
+        // Version
+        tab = line.find('\t', pos);
+        if (tab == std::string::npos) continue;
+        version = line.substr(pos, tab - pos);
+        pos = tab + 1;
+
+        // NumVotes
+        tab = line.find('\t', pos);
+        if (tab == std::string::npos) continue;
+        try { votes = std::stoul(line.substr(pos, tab - pos)); } catch (...) {}
+        pos = tab + 1;
+
+        // Popularity
+        tab = line.find('\t', pos);
+        if (tab == std::string::npos) continue;
+        try { popularity = std::stod(line.substr(pos, tab - pos)); } catch (...) {}
+        pos = tab + 1;
+
+        // OutOfDate
+        tab = line.find('\t', pos);
+        if (tab == std::string::npos) continue;
+        try { outofdate = std::stoull(line.substr(pos, tab - pos)); } catch (...) {}
+        pos = tab + 1;
+        // Maintainer (pos to end) — not stored in index cache
+
+        // Build JSON object
+        json pkg = json::object();
+        pkg["Name"] = name;
+        pkg["Version"] = version;
+        pkg["NumVotes"] = votes;
+        pkg["Popularity"] = popularity;
+        pkg["OutOfDate"] = outofdate;
+        result.metadata[name] = std::move(pkg);
+    }
+
+    return result;
 }
 
 /// Simple Arch Linux version comparison.
@@ -99,13 +211,86 @@ static long long now_unix() {
 }
 
 // ─── Global state (file-local, accessible to all functions in this file) ──
-
 static std::map<std::string, nlohmann::json> g_aur_data;  // name -> full JSON object
 static std::map<std::string, long long> g_checked;        // name -> last-checked unix time
 static bool g_initialized{false};
 static bool g_loaded_from_disk{false};
+static bool g_attempted_search_index{false};
+static bool g_search_index_complete{false};
+static std::vector<std::string> g_names;
+static std::uint64_t g_names_signature{};
+static bool g_names_loaded{false};
+static std::optional<bm25::Index> g_rank_index;
+static std::map<std::string, long long> g_search_checked;
+static std::set<std::string> g_search_attempted;
 
 // ─── Helper implementations (defined after global state) ──
+
+static std::uint64_t names_signature(std::string_view text) {
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (const auto c : text) { hash ^= static_cast<unsigned char>(c); hash *= 1099511628211ULL; }
+    return hash;
+}
+static std::filesystem::path names_path(std::uint64_t signature) {
+    return get_cache_path().parent_path() / ("aur-names-" + std::to_string(signature) + ".txt");
+}
+static void save_names(std::vector<std::string> names) {
+    if (names.size() > 1000000) throw source_error("too many AUR names");
+    if (!std::is_sorted(names.begin(), names.end())) std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    std::string text;
+    for (const auto& name : names) {
+        if (name.empty() || name.size() > 4096 || std::any_of(name.begin(), name.end(), [](unsigned char c) {
+            return std::isspace(c) || std::iscntrl(c);
+        })) throw source_error("invalid AUR name");
+        text += name + '\n';
+    }
+    if (text.size() > 16 * 1024 * 1024) throw source_error("AUR names exceed 16 MiB");
+    const auto signature = names_signature(text);
+    const auto destination = names_path(signature);
+    std::filesystem::create_directories(destination.parent_path());
+    const auto temporary = destination.string() + ".tmp-" + std::to_string(getpid());
+    try {
+        std::ofstream output(temporary, std::ios::binary);
+        output.write(text.data(), static_cast<std::streamsize>(text.size()));
+        output.flush();
+        if (!output) throw source_error("cannot write AUR names");
+        output.close();
+        std::filesystem::rename(temporary, destination);
+    } catch (...) {
+        std::error_code error;
+        std::filesystem::remove(temporary, error);
+        throw;
+    }
+    g_names = std::move(names);
+    g_names_signature = signature;
+    g_names_loaded = true;
+    g_rank_index.reset();
+}
+static void load_names() {
+    if (g_names_loaded || !g_names_signature) return;
+    g_names_loaded = true;
+    try {
+        const auto path = names_path(g_names_signature);
+        if (std::filesystem::file_size(path) > 16 * 1024 * 1024) throw source_error("oversized AUR names");
+        std::ifstream input(path, std::ios::binary);
+        const std::string text{std::istreambuf_iterator<char>(input), {}};
+        if (!input || names_signature(text) != g_names_signature || text.empty() || text.back() != '\n')
+            throw source_error("invalid AUR names");
+        std::istringstream lines(text);
+        for (std::string name; std::getline(lines, name);) {
+            if (g_names.size() >= 1000000 || name.empty() || name.size() > 4096 ||
+                std::any_of(name.begin(), name.end(), [](unsigned char c) { return std::isspace(c) || std::iscntrl(c); }) ||
+                (!g_names.empty() && g_names.back() >= name)) throw source_error("invalid AUR name order");
+            g_names.push_back(std::move(name));
+        }
+    } catch (const std::exception&) {
+        g_names.clear();
+        g_names_signature = 0;
+        g_search_index_complete = false;
+    }
+}
+static void save_to_disk();
 
 static bool load_from_disk() {
     auto path = get_cache_path();
@@ -116,16 +301,52 @@ static bool load_from_disk() {
 
     try {
         json data = json::parse(file);
+        g_search_index_complete = data.value("search_index_complete", false);
+        if (data.contains("name_index")) {
+            const auto& signature = data["name_index"];
+            if (signature.is_number_unsigned() && signature.get<std::uint64_t>() != 0)
+                g_names_signature = signature.get<std::uint64_t>();
+            else g_search_index_complete = false;
+        }
+        if (data.contains("search_checked") && data["search_checked"].is_object()) {
+            for (const auto& [term, timestamp] : data["search_checked"].items())
+                if (timestamp.is_number_integer()) g_search_checked[term] = timestamp.get<long long>();
+        }
         if (data.contains("checked") && data["checked"].is_object()) {
             for (auto& [name, ts] : data["checked"].items()) {
                 if (ts.is_number()) g_checked[name] = ts.get<long long>();
             }
         }
-        if (data.contains("packages") && data["packages"].is_array()) {
-            for (auto& pkg : data["packages"]) {
-                if (pkg.contains("Name")) {
-                    std::string name = pkg["Name"].get<std::string>();
-                    g_aur_data[name] = pkg;
+        if (data.contains("packages")) {
+            if (data["packages"].is_array()) {
+                // Old format: array of package objects
+                for (auto& pkg : data["packages"]) {
+                    if (pkg.contains("Name")) {
+                        std::string name = pkg["Name"].get<std::string>();
+                        g_aur_data[name] = std::move(pkg);
+                    }
+                }
+            } else if (data["packages"].is_object()) {
+                // New format: object keyed by package name
+                for (auto& [name, pkg] : data["packages"].items()) {
+                    if (pkg.contains("Name")) {
+                        g_aur_data[name] = std::move(pkg);
+                    }
+                }
+            }
+            if (g_search_index_complete && !g_names_signature) {
+                try {
+                    std::vector<std::string> names;
+                    for (const auto& [name, package] : g_aur_data) { (void)package; names.push_back(name); }
+                    save_names(std::move(names));
+                    for (auto it = g_aur_data.begin(); it != g_aur_data.end();) {
+                        if (!it->second.contains("Description") && it->second.value("Version", std::string{}).empty())
+                            it = g_aur_data.erase(it);
+                        else ++it;
+                    }
+                    save_to_disk();
+                } catch (const std::exception& e) {
+                    std::cerr << "warning: cannot migrate AUR names: " << e.what() << '\n';
                 }
             }
             return true;
@@ -134,24 +355,36 @@ static bool load_from_disk() {
 
     return false;
 }
-
 static void save_to_disk() {
+    g_rank_index.reset();
     auto path = get_cache_path();
     std::filesystem::create_directories(path.parent_path());
 
     json data;
-    data["packages"] = json::array();
+    data["search_index_complete"] = g_search_index_complete;
+    if (g_names_signature) data["name_index"] = g_names_signature;
+    data["search_checked"] = g_search_checked;
+    data["packages"] = json::object();
     for (auto& [name, pkg] : g_aur_data) {
-        data["packages"].push_back(pkg);
+        data["packages"][name] = pkg;
     }
     data["checked"] = json::object();
     for (auto& [name, ts] : g_checked) {
         data["checked"][name] = ts;
     }
 
-    std::ofstream file(path);
-    if (file) {
-        file << data.dump(2);
+    const auto temporary = path.string() + ".tmp-" + std::to_string(getpid());
+    try {
+        std::ofstream file(temporary, std::ios::trunc);
+        file << data.dump();
+        file.flush();
+        if (!file) throw source_error("cannot write AUR cache");
+        file.close();
+        std::filesystem::rename(temporary, path);
+    } catch (...) {
+        std::error_code error;
+        std::filesystem::remove(temporary, error);
+        throw;
     }
 }
 
@@ -167,10 +400,6 @@ static bool cache_is_stale() {
 
 /// Incrementally update the cache by fetching only stale packages.
 static void incremental_update() {
-    static httplib::Client cli("https://aur.archlinux.org");
-    cli.set_connection_timeout(std::chrono::seconds(5));
-    cli.set_read_timeout(std::chrono::seconds(15));
-
     // Collect packages that are stale (checked > 3 hours ago or never checked).
     std::vector<std::string> stale_names;
     const long long now = now_unix();
@@ -187,37 +416,87 @@ static void incremental_update() {
     terminal::info("Refreshing " + std::to_string(stale_names.size()) +
                    " stale AUR package(s)...");
 
-    // Batch-fetch stale packages (150 per request).
-    // Do NOT call merge_results here — it calls save_to_disk() which would
-    // write stale timestamps to disk before we update g_checked.  Instead,
-    // update g_aur_data inline and do a single save at the end.
-    constexpr size_t kBatchSize = 150;
-    for (size_t offset = 0; offset < stale_names.size(); offset += kBatchSize) {
-        const size_t end = std::min(offset + kBatchSize, stale_names.size());
-        std::string path = "/rpc?v=5&type=info";
-        for (size_t i = offset; i < end; ++i) {
-            path += "&arg[]=" + detail::url_encode(stale_names[i]);
-        }
+    const auto result = aur_rpc::info(stale_names);
+    apply_info(result);
+    if (!result.failures.empty())
+        std::cerr << "warning: AUR refresh incomplete; failed packages retain cached metadata\n";
+}
 
+/// Hydrate missing metadata in bounded batches instead of one request per hit.
+static void fetch_metadata(const std::vector<bm25::RankedResult>& matches) {
+    std::vector<std::string> missing;
+    for (const auto& match : matches) {
+        if (!g_aur_data.contains(match.label) || !g_aur_data.at(match.label).contains("Description")) missing.push_back(match.label);
+    }
+    if (missing.empty()) return;
+    try {
+        aur_rpc::Options options;
+        options.timeout = std::chrono::seconds(5);
+        options.attempts = 1; // Interactive search must not wait through retries.
+        apply_info(aur_rpc::info(missing, options));
+    } catch (const std::exception& e) {
+        std::cerr << "warning: failed to save AUR search metadata: " << e.what() << '\n';
+    }
+}
+
+// One successful token search supplies candidates for an AND query even when
+// its words are nonadjacent. Prefer specific terms; try at most three when
+// the server rejects a broad term. Ranking still applies the complete query.
+static void discover_descriptions(const std::string& query) {
+    std::vector<std::string> terms;
+    for (const auto term : bm25::tokenize(query)) terms.emplace_back(term);
+    for (auto& term : terms)
+        for (auto& character : term)
+            character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+    std::sort(terms.begin(), terms.end(), [](const auto& a, const auto& b) {
+        return a.size() != b.size() ? a.size() > b.size() : a < b;
+    });
+    terms.erase(std::unique(terms.begin(), terms.end()), terms.end());
+    unsigned int attempts = 0;
+    for (const auto& term : terms) {
+        if (term.size() < 2 || term.size() > 128) continue;
+        const auto checked = g_search_checked.find(term);
+        if (checked != g_search_checked.end() && now_unix() >= checked->second &&
+            now_unix() - checked->second < std::chrono::duration_cast<std::chrono::seconds>(kCheckTtl).count())
+            return;
+        if (!g_search_attempted.insert(term).second) continue;
         try {
-            auto res = cli.Get(path.c_str());
-            if (!res || res->status != 200) continue;
-            auto data = json::parse(res->body);
-            if (!data.contains("results") || !data["results"].is_array()) continue;
-            for (auto& pkg : data["results"]) {
-                const auto name = pkg.value("Name", std::string{});
-                if (!name.empty()) g_aur_data[name] = pkg;
+            aur_rpc::Options options;
+            options.timeout = std::chrono::seconds(5);
+            options.attempts = 1;
+            const auto data = aur_rpc::get("/rpc?v=5&type=search&by=name-desc&arg=" +
+                                            detail::url_encode(term), options);
+            if (data.value("type", std::string{}) == "error" ||
+                !data.contains("results") || !data["results"].is_array() || data["results"].size() > 5000)
+                throw source_error("invalid or overly broad search response");
+            for (const auto& package : data["results"]) {
+                if (!package.is_object() || !package.contains("Name") || !package["Name"].is_string() ||
+                    !package.contains("Description") ||
+                    (!package["Description"].is_null() && !package["Description"].is_string()))
+                    throw source_error("invalid search package metadata");
             }
-        } catch (...) {
-            // Ignore individual batch failures.
+            for (const auto& package : data["results"]) {
+                const auto name = package["Name"].get<std::string>();
+                if (name.empty()) continue;
+                // Search objects have fewer fields than info objects. Preserve
+                // previously hydrated dependency metadata when refreshing them.
+                auto& cached = g_aur_data[name];
+                if (!cached.is_object()) cached = json::object();
+                cached.update(package);
+            }
+            g_rank_index.reset();
+            g_search_checked[term] = now_unix();
+            try { save_to_disk(); }
+            catch (const std::exception& e) {
+                std::cerr << "warning: cannot save AUR search metadata: " << e.what() << '\n';
+            }
+            return;
+        } catch (const std::exception& e) {
+            std::cerr << "warning: AUR description search unavailable for '" << term
+                      << "': " << e.what() << "; using cached results\n";
         }
+        if (++attempts == 3) break;
     }
-
-    // Mark all stale packages as just-checked and save once at the end.
-    for (auto& name : stale_names) {
-        g_checked[name] = now;
-    }
-    save_to_disk();
 }
 
 // ─── Public API ──────────────────────────────────────────────────────
@@ -229,28 +508,25 @@ void init(bool force_refresh) {
     g_loaded_from_disk = load_from_disk();
 
     if (force_refresh) {
-        // Full refresh: fetch all packages and replace the cache.
+        // Full refresh: download AUR index (fast, single request).
         try {
-            json response = fetch_all_packages();
-            if (response.contains("results") && response["results"].is_array()) {
-                g_aur_data.clear();
-                for (auto& pkg : response["results"]) {
-                    if (pkg.contains("Name")) {
-                        std::string name = pkg["Name"].get<std::string>();
-                        g_aur_data[name] = pkg;
-                    }
-                }
-                save_to_disk();
-            }
+            auto response = fetch_index();
+            save_names(std::move(response.names));
+            g_aur_data.clear();
+            g_checked.clear();
+            for (auto& [name, package] : response.metadata.items()) g_aur_data[name] = std::move(package);
+            g_search_checked.clear();
+            g_search_attempted.clear();
+            g_search_index_complete = !g_names.empty();
+            save_to_disk();
         } catch (const source_error& e) {
-            // Cache load failure is non-fatal — use what we have from disk
-            std::cerr << "warning: failed to refresh AUR cache: " << e.what() << "\n";
+            std::cerr << "warning: failed to refresh AUR index: " << e.what() << "\n";
             if (!g_loaded_from_disk) {
                 std::cerr << "warning: no cached data available\n";
             }
         }
     } else {
-        // Incremental update: only fetch stale packages.
+        // Incremental update: only fetch stale packages via RPC.
         incremental_update();
     }
 
@@ -258,15 +534,27 @@ void init(bool force_refresh) {
 }
 
 void shutdown() {
-    // Nothing to do — cache is in-memory only at shutdown
+    g_aur_data.clear();
+    g_names.clear();
+    g_names_signature = 0;
+    g_names_loaded = false;
+    g_checked.clear();
+    g_search_checked.clear();
+    g_search_attempted.clear();
+    g_rank_index.reset();
+    g_initialized = g_loaded_from_disk = g_attempted_search_index = g_search_index_complete = false;
 }
 
 std::vector<std::string> get_all_names() {
-    std::vector<std::string> names;
-    names.reserve(g_aur_data.size());
+    load_names();
+    std::vector<std::string> names = g_names;
+    names.reserve(names.size() + g_aur_data.size());
     for (auto& [name, _] : g_aur_data) {
         names.push_back(name);
     }
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    std::erase_if(names, [](const auto& name) { return g_checked.contains(name) && !g_aur_data.contains(name); });
     return names;
 }
 
@@ -277,61 +565,124 @@ std::optional<nlohmann::json> get(const std::string& name) {
 }
 
 std::vector<SearchResult> search(const std::string& query, unsigned int limit, SortOrder order) {
-    if (query.empty()) return {};
+    if (limit == 0 || bm25::tokenize(query).empty()) return {};
 
-    // Build items list for fuzzy search: (name, description)
-    std::vector<std::pair<std::string, std::string>> items;
-    items.reserve(g_aur_data.size());
-    
-    for (auto& [name, pkg] : g_aur_data) {
-        std::string desc = "";
-        if (pkg.contains("Description") && pkg["Description"].is_string()) {
-            desc = pkg["Description"].get<std::string>();
+    load_names();
+    discover_descriptions(query);
+
+    // A new installation has no checked packages for incremental_update().
+    // Bootstrap lazily so ordinary non-search commands do not download the index.
+    if (!g_search_index_complete && !g_attempted_search_index) {
+        g_attempted_search_index = true;
+        try {
+            auto index = fetch_index();
+            if (index.names.empty()) throw source_error("AUR search index is empty");
+            save_names(std::move(index.names));
+            for (auto& [name, pkg] : index.metadata.items()) {
+                if (!g_aur_data.contains(name)) g_aur_data[name] = std::move(pkg);
+            }
+            g_search_index_complete = true;
+            save_to_disk();
+        } catch (const std::exception& e) {
+            std::cerr << "warning: AUR search index unavailable: " << e.what() << '\n';
         }
-        items.push_back({name, desc});
     }
 
-    // Perform fuzzy search
-    auto fuzzy_results = fuzzy::search_fuzzy(items, query, limit * 3);  // Get extra candidates for post-filtering
+    // Phase 1: rank names and already-cached descriptions without network I/O.
+    if (!g_rank_index) {
+        std::vector<bm25::Index::Item> name_items;
+        name_items.reserve(g_aur_data.size());
+        for (const auto& [name, pkg] : g_aur_data) {
+            name_items.emplace_back(name, pkg.contains("Description") && pkg["Description"].is_string()
+                ? pkg["Description"].get<std::string>() : "");
+        }
+        std::string excluded;
+        for (const auto& [name, timestamp] : g_checked) {
+            (void)timestamp;
+            if (!g_aur_data.contains(name)) excluded += name + '\n';
+        }
+        const auto signature = bm25::Index::fingerprint(name_items) ^ g_names_signature ^ names_signature(excluded);
+        const auto index_path = get_cache_path().parent_path() / "aur-search.index";
+        g_rank_index = bm25::Index::load(index_path, signature);
+        if (!g_rank_index) {
+            // Merge sorted metadata with the compact catalog only when the
+            // persisted index is missing or stale, never on ordinary startup.
+            std::vector<bm25::Index::Item> documents;
+            documents.reserve(g_names.size() + name_items.size());
+            auto metadata = name_items.begin();
+            for (const auto& name : g_names) {
+                if (g_checked.contains(name) && !g_aur_data.contains(name)) continue;
+                while (metadata != name_items.end() && metadata->first < name)
+                    documents.push_back(std::move(*metadata++));
+                if (metadata != name_items.end() && metadata->first == name)
+                    documents.push_back(std::move(*metadata++));
+                else documents.emplace_back(name, "");
+            }
+            while (metadata != name_items.end()) documents.push_back(std::move(*metadata++));
+            g_rank_index.emplace(documents);
+            g_rank_index->save(index_path, signature);
+        }
+    }
+    auto bm25_results = g_rank_index->search(query, limit);
 
-    if (fuzzy_results.empty()) return {};
+    if (bm25_results.empty()) return {};
 
-    // Convert to SearchResult with metadata from JSON
+    fetch_metadata(bm25_results);
+
+    std::string normalized = query;
+    for (auto& c : normalized) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string exact_name;
+    for (const auto& match : bm25_results) {
+        std::string name = match.label;
+        for (auto& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (name == normalized) { exact_name = match.label; break; }
+    }
+
+    // Phase 2: Fetch descriptions for ranked results.
     std::vector<SearchResult> results;
-    results.reserve(fuzzy_results.size());
+    results.reserve(bm25_results.size());
 
-    for (auto& fr : fuzzy_results) {
-        auto it = g_aur_data.find(fr.name);
-        if (it == g_aur_data.end()) continue;
+    const auto unavailable_metadata = json::object();
+    for (auto& br : bm25_results) {
+        auto it = g_aur_data.find(br.label);
+        if (it == g_aur_data.end() && g_checked.contains(br.label)) continue;
 
-        const auto& pkg = it->second;
+        // A catalog name remains useful offline even when its metadata could
+        // not be hydrated. Successful negative info answers still remove it.
+        const auto& pkg = it == g_aur_data.end() ? unavailable_metadata : it->second;
         SearchResult sr{};
-        sr.name = fr.name;
-        sr.pkgname = pkg.value("PackageBase", fr.name);
-        sr.desc = pkg.value("Description", "");
-        sr.numvotes = pkg.value("NumVotes", 0u);
-        sr.popularity = pkg.contains("Popularity") && pkg["Popularity"].is_number() 
-                        ? pkg["Popularity"].get<double>() : 0.0;
-        sr.outofdate_ts = pkg.value("OutOfDate", 0ULL);
-        sr.relevance_score = fr.score;
-        results.push_back(sr);
+        sr.name = br.label;
+        sr.version = pkg.value("Version", std::string{});
+        sr.pkgname = pkg.value("Name", br.label);
 
-        if (results.size() >= limit) break;
+        if (pkg.contains("Description") && pkg["Description"].is_string())
+            sr.desc = pkg["Description"].get<std::string>();
+
+        sr.numvotes = pkg.value("NumVotes", 0u);
+        sr.popularity = pkg.contains("Popularity") && pkg["Popularity"].is_number()
+                        ? pkg["Popularity"].get<double>() : 0.0;
+        sr.outofdate_ts = pkg.contains("OutOfDate") && pkg["OutOfDate"].is_number_unsigned()
+            ? pkg["OutOfDate"].get<unsigned long long>() : 0ULL;
+        sr.relevance_score = br.score;
+        results.push_back(sr);
     }
 
     // Sort based on requested order
     switch (order) {
         case SortOrder::Votes:
             std::sort(results.begin(), results.end(),
-                      [](const SearchResult& a, const SearchResult& b) {
-                          if (a.relevance_score != b.relevance_score) 
+                      [&](const SearchResult& a, const SearchResult& b) {
+                          if ((a.name == exact_name) != (b.name == exact_name)) return a.name == exact_name;
+                          if (a.relevance_score != b.relevance_score)
                               return a.relevance_score > b.relevance_score;
-                          return a.numvotes > b.numvotes;
+                          if (a.numvotes != b.numvotes) return a.numvotes > b.numvotes;
+                          return a.name < b.name;
                       });
             break;
         case SortOrder::Updated:
             std::sort(results.begin(), results.end(),
-                      [](const SearchResult& a, const SearchResult& b) {
+                      [&](const SearchResult& a, const SearchResult& b) {
+                          if ((a.name == exact_name) != (b.name == exact_name)) return a.name == exact_name;
                           if (a.relevance_score != b.relevance_score)
                               return a.relevance_score > b.relevance_score;
                           if (a.outofdate_ts == 0 && b.outofdate_ts == 0) return a.name < b.name;
@@ -342,12 +693,14 @@ std::vector<SearchResult> search(const std::string& query, unsigned int limit, S
             break;
         case SortOrder::Popular:
             std::sort(results.begin(), results.end(),
-                      [](const SearchResult& a, const SearchResult& b) {
+                      [&](const SearchResult& a, const SearchResult& b) {
+                          if ((a.name == exact_name) != (b.name == exact_name)) return a.name == exact_name;
                           if (a.relevance_score != b.relevance_score)
                               return a.relevance_score > b.relevance_score;
                           if (a.popularity != b.popularity)
                               return a.popularity > b.popularity;
-                          return a.numvotes > b.numvotes;
+                          if (a.numvotes != b.numvotes) return a.numvotes > b.numvotes;
+                          return a.name < b.name;
                       });
             break;
     }
@@ -356,11 +709,27 @@ std::vector<SearchResult> search(const std::string& query, unsigned int limit, S
 }
 
 bool has(const std::string& name) {
-    return g_aur_data.find(name) != g_aur_data.end();
+    if (g_aur_data.contains(name)) return true;
+    if (g_checked.contains(name)) return false;
+    load_names();
+    return std::binary_search(g_names.begin(), g_names.end(), name);
 }
 
 bool is_fresh() {
     return g_loaded_from_disk && !cache_is_stale();
+}
+
+void apply_info(const aur_rpc::InfoResult& result) {
+    if (result.checked.empty()) return;
+    const auto now = now_unix();
+    for (const auto& name : result.checked) {
+        g_aur_data.erase(name);
+        g_checked[name] = now;
+    }
+    for (const auto& package : result.packages)
+        g_aur_data[package.at("Name").get<std::string>()] = package;
+    save_to_disk();
+    g_loaded_from_disk = true;
 }
 
 void merge_results(const nlohmann::json& results) {
@@ -417,9 +786,7 @@ std::filesystem::path cache_path() {
 }
 
 void refresh() {
-    g_aur_data.clear();
-    g_loaded_from_disk = false;
-    g_initialized = false;
+    shutdown();
     init(true);
 }
 

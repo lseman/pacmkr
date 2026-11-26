@@ -59,18 +59,22 @@ std::vector<AurPackage> search(const std::string& query);
 AurPackageInfo fetch(const std::string& pkgname);
 
 /// Fetch full info for multiple AUR packages. Large request sets are split
-/// into several RPC calls so the AUR's URL-length limit is never hit.
+/// into bounded concurrent RPC calls by name count and encoded URL bytes.
+/// Throws if any batch fails; absent names in a successful response are omitted.
 std::vector<AurPackageInfo> fetch_batch(const std::vector<std::string>& pkgnames);
 
-/// AUR package bases that satisfy a virtual dependency (RPC `by=provides`),
-/// best match first (exact name, then vote count). The version constraint,
-/// if any, is stripped before the query.
+/// Actual AUR package names returned by RPC `by=provides`, ordered for display
+/// (exact name, votes, name). Search does not validate version constraints;
+/// the resolver hydrates full metadata before selecting a provider.
 std::vector<std::string> providers(const std::string& dep);
 
 /// Download PKGBUILD from AUR git repo into dest directory.
 /// Returns the path to the PKGBUILD file.
 std::filesystem::path download_pkgbuild(const std::string& pkgname,
                                          const std::filesystem::path& dest);
+std::vector<std::filesystem::path> download_pkgbuilds(const std::vector<std::string>& names,
+                                                    const std::filesystem::path& dest,
+                                                    int max_jobs = 4);
 
 /// Check if a package exists in official repos.
 bool is_official_package(const std::string& pkgname);

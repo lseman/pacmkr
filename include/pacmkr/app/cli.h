@@ -4,6 +4,7 @@
 #include <optional>
 #include <vector>
 #include <filesystem>
+#include <map>
 
 namespace pacmkr::cli {
 
@@ -31,6 +32,14 @@ struct Cli {
     bool cleanbuild{false};               // -C
     bool clean{false};                    // -c
     bool force{false};                    // -f
+    bool reuse{false};                    // --reuse: validate and reuse build archives
+    std::filesystem::path checkpoint;     // --checkpoint FILE: start a recoverable build plan
+    std::filesystem::path resume;         // --resume FILE: continue the saved plan
+    std::filesystem::path chroot;         // --chroot DIR: Arch devtools root/copy layout
+    std::vector<std::string> chroot_packages; // --chroot-package FILE; prior stages are added internally
+    std::filesystem::path chroot_manifest;   // Internal, unique result channel for a build worker
+    unsigned int build_jobs{4};
+    unsigned int fetch_jobs{4};
     bool install{false};                  // -i
     bool noarchive{false};                // --noarchive
     bool geninteg{false};                 // -g
@@ -67,6 +76,7 @@ struct Cli {
     // ─── AUR integration (pacmkr extensions) ───────────────────────
     bool aur{false};                      // --aur: build from AUR
     bool aur_deps{false};                 // --aur-deps: auto-resolve deps
+    std::map<std::string, std::string> provider_choices;
     bool no_review{false};                // --noreview: explicitly skip AUR file review
     std::optional<std::string> search;    // --search QUERY
     unsigned int limit{10};               // --limit N
