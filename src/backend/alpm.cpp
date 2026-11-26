@@ -73,28 +73,60 @@ static std::string last_error(const std::string& action) {
     return message;
 }
 
+struct Prompt {
+    std::string text;
+    bool default_yes{false};
+};
+
+// Defaults are pacman's: anything that removes a conflicting package or silently
+// leaves out a requested one must be accepted explicitly.
+static Prompt describe(const alpm_question_t& question) {
+    const auto name = [](alpm_pkg_t* package) { return std::string(alpm_pkg_get_name(package)); };
+    switch (question.type) {
+        case ALPM_QUESTION_INSTALL_IGNOREPKG:
+            return {name(question.install_ignorepkg.pkg) +
+                    " is in IgnorePkg/IgnoreGroup. Install anyway?", true};
+        case ALPM_QUESTION_REPLACE_PKG:
+            return {"Replace " + name(question.replace.oldpkg) + " with " +
+                    name(question.replace.newpkg) + "?", true};
+        case ALPM_QUESTION_CONFLICT_PKG: {
+            const auto* conflict = question.conflict.conflict;
+            return {name(conflict->package1) + " and " + name(conflict->package2) +
+                    " are in conflict. Remove " + name(conflict->package2) + "?", false};
+        }
+        case ALPM_QUESTION_REMOVE_PKGS: {
+            std::string packages;
+            for (auto* item = question.remove_pkgs.packages; item; item = item->next)
+                packages += " " + name(static_cast<alpm_pkg_t*>(item->data));
+            return {"Skip packages with unresolved dependencies:" + packages + "?", false};
+        }
+        case ALPM_QUESTION_CORRUPTED_PKG:
+            return {std::string(question.corrupted.filepath) + " is corrupted. Delete it?", true};
+        case ALPM_QUESTION_IMPORT_KEY: {
+            const auto* key = question.import_key.fingerprint;
+            const auto* owner = question.import_key.uid;
+            return {"Import signing key " + std::string(key ? key : "(unknown)") +
+                    (owner ? " (" + std::string(owner) + ")" : "") + "?", true};
+        }
+        default: return {"Accept the requested transaction change?", false};
+    }
+}
+
 static void question_callback(void*, alpm_question_t* question) {
     if (!question) return;
     if (question->type == ALPM_QUESTION_SELECT_PROVIDER) {
         question->select_provider.use_index = 0;
         return;
     }
-    if (g_no_confirm) { question->any.answer = 1; return; }
-    const char* prompt = "Accept the requested transaction change?";
-    switch (question->type) {
-        case ALPM_QUESTION_INSTALL_IGNOREPKG: prompt = "Install an ignored package?"; break;
-        case ALPM_QUESTION_REPLACE_PKG: prompt = "Replace the installed package?"; break;
-        case ALPM_QUESTION_CONFLICT_PKG: prompt = "Remove the conflicting package?"; break;
-        case ALPM_QUESTION_CORRUPTED_PKG: prompt = "Delete the corrupted package file?"; break;
-        case ALPM_QUESTION_REMOVE_PKGS: prompt = "Skip packages with unresolved dependencies?"; break;
-        case ALPM_QUESTION_IMPORT_KEY: prompt = "Import the required signing key?"; break;
-        default: break;
-    }
+    const auto prompt = describe(*question);
+    if (g_no_confirm) { question->any.answer = prompt.default_yes; return; }
     if (!isatty(STDIN_FILENO)) { question->any.answer = 0; return; }
-    std::cout << prompt << " [Y/n] " << std::flush;
+    std::cout << prompt.text << (prompt.default_yes ? " [Y/n] " : " [y/N] ") << std::flush;
     std::string answer;
-    std::getline(std::cin, answer);
-    question->any.answer = answer.empty() || (answer[0] != 'n' && answer[0] != 'N');
+    // A closed input declines, whatever the default.
+    if (!std::getline(std::cin, answer)) { question->any.answer = 0; return; }
+    question->any.answer = answer.empty() ? prompt.default_yes
+                                          : answer.front() == 'y' || answer.front() == 'Y';
 }
 
 static void progress_callback(void*, alpm_progress_t event, const char* pkg,
@@ -292,6 +324,31 @@ struct Transaction {
     Transaction& operator=(const Transaction&) = delete;
 };
 
+/// Name the packages behind a failed prepare, releasing libalpm's list.
+static std::string take_prepare_details(alpm_errno_t error, alpm_list_t* data) {
+    std::string details;
+    for (auto* item = data; item; item = item->next) {
+        if (error == ALPM_ERR_CONFLICTING_DEPS) {
+            auto* conflict = static_cast<alpm_conflict_t*>(item->data);
+            details += "\n  " + std::string(alpm_pkg_get_name(conflict->package1)) +
+                       " conflicts with " + alpm_pkg_get_name(conflict->package2);
+            alpm_conflict_free(conflict);
+        } else if (error == ALPM_ERR_UNSATISFIED_DEPS) {
+            auto* missing = static_cast<alpm_depmissing_t*>(item->data);
+            char* dependency = alpm_dep_compute_string(missing->depend);
+            details += "\n  " + std::string(missing->target) + " requires " +
+                       (dependency ? dependency : "an unavailable dependency");
+            std::free(dependency);
+            alpm_depmissing_free(missing);
+        } else if (error == ALPM_ERR_PKG_INVALID_ARCH) {
+            details += "\n  " + std::string(static_cast<char*>(item->data)) + " has an invalid architecture";
+            std::free(item->data);
+        }
+    }
+    alpm_list_free(data);
+    return details;
+}
+
 static int commit_transaction() {
     if (!alpm_trans_get_add(g_handle) && !alpm_trans_get_remove(g_handle)) {
         terminal::success("System packages are already current");
@@ -299,8 +356,10 @@ static int commit_transaction() {
     }
 
     alpm_list_t* data = nullptr;
-    if (alpm_trans_prepare(g_handle, &data) < 0)
-        throw alpm_error(last_error("cannot prepare transaction"));
+    if (alpm_trans_prepare(g_handle, &data) < 0) {
+        const auto message = last_error("cannot prepare transaction");
+        throw alpm_error(message + take_prepare_details(alpm_errno(g_handle), data));
+    }
     if (!g_no_confirm) {
         std::cout << "\nPackages to install or upgrade:\n";
         for (auto* item = alpm_trans_get_add(g_handle); item; item = item->next) {
@@ -760,10 +819,29 @@ static void warn_about_newer_local_packages() {
     }
 }
 
+/// Commit, recording newly installed members of `dependencies` as installed
+/// for another package. Packages that were already installed keep their reason.
+static int commit_as_dependencies(const std::set<std::string>& dependencies) {
+    auto* local = alpm_get_localdb(g_handle);
+    std::vector<std::string> added;
+    for (const auto& name : dependencies)
+        if (!alpm_db_get_pkg(local, name.c_str())) added.push_back(name);
+    const int result = commit_transaction();
+    if (result != 0) return result;
+    for (const auto& name : added) {
+        auto* package = alpm_db_get_pkg(local, name.c_str());
+        // The files are installed either way, so report rather than fail.
+        if (package && alpm_pkg_set_reason(package, ALPM_PKG_REASON_DEPEND) < 0)
+            terminal::warning(last_error("cannot record " + name + " as a dependency"));
+    }
+    return 0;
+}
+
 int install(const std::vector<std::string>& packages, bool needed, bool no_confirm,
             const std::vector<std::string>& ignore,
             const std::vector<std::string>& ignore_groups,
-            const std::vector<std::string>& overwrite) {
+            const std::vector<std::string>& overwrite,
+            const std::set<std::string>& as_dependencies) {
     apply_transaction_options(ignore, ignore_groups, overwrite);
     Transaction tx(needed ? ALPM_TRANS_FLAG_NEEDED : 0, no_confirm);
     for (const auto& name : packages) {
@@ -773,7 +851,7 @@ int install(const std::vector<std::string>& packages, bool needed, bool no_confi
         if (!found) throw alpm_error("repository package not found: " + name);
         if (alpm_add_pkg(g_handle, found) < 0) throw alpm_error(last_error("cannot add " + name));
     }
-    return commit_transaction();
+    return commit_as_dependencies(as_dependencies);
 }
 
 int system_upgrade(bool allow_downgrade, bool no_confirm,
@@ -825,7 +903,8 @@ int download(const std::vector<std::string>& packages, bool sysupgrade, bool no_
     return commit_transaction();
 }
 
-int install_files(const std::vector<std::string>& paths, bool no_confirm) {
+int install_files(const std::vector<std::string>& paths, bool no_confirm,
+                  const std::set<std::string>& as_dependencies) {
     Transaction tx(0, no_confirm);
 
     // Split remote URLs from local paths and download the former into the cache.
@@ -858,7 +937,7 @@ int install_files(const std::vector<std::string>& paths, bool no_confirm) {
             throw alpm_error(last_error("cannot load package " + path));
         if (alpm_add_pkg(g_handle, pkg) < 0) throw alpm_error(last_error("cannot add package " + path));
     }
-    return commit_transaction();
+    return commit_as_dependencies(as_dependencies);
 }
 
 Package load_package_file(const std::string& path) {
@@ -1506,7 +1585,7 @@ int install_sync_packages(const std::vector<std::string>& makedeps,
     }
 
     if (geteuid() != 0 && uses_system_root()) {
-        std::vector<std::string> arguments{"--native-repo-install", "-S", "--config",
+        std::vector<std::string> arguments{"--native-repo-install", "-S", "--asdeps", "--config",
                                             std::filesystem::absolute(g_config_path).string()};
         if (no_confirm) arguments.push_back("--noconfirm");
         arguments.push_back("--");
@@ -1515,7 +1594,8 @@ int install_sync_packages(const std::vector<std::string>& makedeps,
         if (result == 0) reload();
         return result;
     }
-    return install(to_install, /*needed=*/false, no_confirm);
+    return install(to_install, /*needed=*/false, no_confirm, {}, {}, {},
+                   {to_install.begin(), to_install.end()});
 }
 
 bool upgrade_ignored(const std::string& name, const std::vector<std::string>& ignore,

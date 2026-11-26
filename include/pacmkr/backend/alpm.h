@@ -213,11 +213,13 @@ void set_log_callback(std::function<void(int, const char*)> cb);
 int refresh_databases(bool force = false);
 
 /// Install repository packages, resolving dependencies in one transaction.
+/// Newly installed packages named in as_dependencies are recorded as such.
 int install(const std::vector<std::string>& packages, bool needed = false,
             bool no_confirm = false,
             const std::vector<std::string>& ignore = {},
             const std::vector<std::string>& ignore_groups = {},
-            const std::vector<std::string>& overwrite = {});
+            const std::vector<std::string>& overwrite = {},
+            const std::set<std::string>& as_dependencies = {});
 
 /// Upgrade every installed package with an available repository version.
 int system_upgrade(bool allow_downgrade = false, bool no_confirm = false,
@@ -240,7 +242,9 @@ int download(const std::vector<std::string>& packages, bool sysupgrade = false,
 
 /// Install package archives produced locally (for example AUR builds).
 /// Entries containing "://" are downloaded to the package cache first (for -U <url>).
-int install_files(const std::vector<std::string>& paths, bool no_confirm = false);
+/// Newly installed packages named in as_dependencies are recorded as such.
+int install_files(const std::vector<std::string>& paths, bool no_confirm = false,
+                  const std::set<std::string>& as_dependencies = {});
 
 /// Install missing build dependencies (makedepends/checkdepends) from sync repos.
 /// Filters out already-installed packages and installs only what's needed.

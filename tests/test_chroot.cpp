@@ -4,6 +4,7 @@
 #include "pacmkr/build/provenance.h"
 #include "pacmkr/backend/alpm.h"
 #include "pacmkr/core/error.h"
+#include <set>
 #include <cassert>
 #include <cstdlib>
 #include <fstream>
@@ -50,7 +51,7 @@ std::string build_environment_snapshot() { assert(getpid() == parent); return "/
 int install_sync_packages(const std::vector<std::string>&, const std::vector<std::string>&, bool) {
     assert(false && "chroot dependencies must never be installed on the host"); return 1;
 }
-int install_files(const std::vector<std::string>& paths, bool) {
+int install_files(const std::vector<std::string>& paths, bool, const std::set<std::string>&) {
     assert(getpid() == parent); ++installs; installed = paths; return 0;
 }
 Package load_package_file(const std::string& path) {

@@ -789,7 +789,7 @@ int run_query_read(const std::vector<std::string>& args,
         if (do_explicit && !do_tree) {
             auto pkgs = alpm::get_explicit_packages();
             for (auto& p : pkgs) {
-                std::cout << p.name << " " << p.version << "\n";
+                std::cout << p.name << (do_quiet ? "" : " " + p.version) << "\n";
             }
         }
 
@@ -867,6 +867,13 @@ int build_aur_stages(const deps::DepGraph& graph, const std::vector<std::string>
         groups[name] = std::filesystem::canonical(directories.at(i)).string();
         edges[name] = graph.nodes.at(name).aur_deps;
     }
+    // Anything in the plan that nobody asked for is installed as a dependency.
+    std::set<std::string> targets;
+    for (const auto& [root, name] : graph.targets) targets.insert(name);
+    auto options = cli;
+    for (const auto& name : graph.build_order)
+        if (!targets.contains(name)) options.dependency_packages.push_back(name);
+
     std::set<std::string> installed_before, requested;
     if (cli.rmdeps) {
         installed_before = alpm::installed_package_names();
@@ -878,7 +885,7 @@ int build_aur_stages(const deps::DepGraph& graph, const std::vector<std::string>
             requested.insert(recipe.pkgbase() + "-debug");
         }
     }
-    const auto status = build::run_build_plan(edges, groups, cli, config::Config::load(),
+    const auto status = build::run_build_plan(edges, groups, options, config::Config::load(),
                                               static_cast<int>(cli.build_jobs), build_only_targets);
     if (status != 0 || !cli.rmdeps) return status;
     return alpm::remove_new_dependencies(installed_before, requested, cli.noconfirm);
@@ -1400,7 +1407,9 @@ int main(int argc, char* argv[]) {
             if (cli.refresh_db) alpm::refresh_databases();
             const int result = native_upgrade
                 ? alpm::system_upgrade(false, cli.noconfirm, cli.ignore, cli.ignoregroup, cli.overwrite)
-                : alpm::install(cli.packages, cli.needed, cli.noconfirm, cli.ignore, cli.ignoregroup, cli.overwrite);
+                : alpm::install(cli.packages, cli.needed, cli.noconfirm, cli.ignore, cli.ignoregroup, cli.overwrite,
+                    cli.database_remove ? std::set<std::string>(cli.packages.begin(), cli.packages.end())
+                                        : std::set<std::string>{});
             alpm::shutdown();
             return result;
         } catch (const std::exception& e) {

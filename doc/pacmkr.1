@@ -247,6 +247,10 @@ Relevant makepkg\-style options include
 .BR \-\-sign ", "
 .BR \-\-rmdeps ", and "
 .BR \-\-printsrcinfo .
+.PP
+Packages newly installed only to satisfy a build, from the repositories or the
+AUR, are recorded as dependencies. Requested packages are recorded as explicitly
+installed, and upgrades keep the existing install reason.
 .TP
 .B \-\-rmdeps
 After a successful build and any installation, remove packages that this run
@@ -300,7 +304,11 @@ Overwrite files that would otherwise conflict. May be repeated.
 Download packages into the cache without installing.
 .TP
 .BR \-n ", " \-\-noconfirm
-Assume the default answer to transaction prompts. AUR file review still
+Assume the default answer to transaction prompts, using the same defaults as
+.BR pacman (8):
+replacements are accepted, while removing a conflicting package or skipping a
+package with unresolved dependencies is declined and the transaction fails.
+AUR file review still
 requires explicit approval unless
 .B \-\-noreview
 is supplied.

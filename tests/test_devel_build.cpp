@@ -2,6 +2,7 @@
 #include "pacmkr/backend/devel.h"
 #include "pacmkr/backend/alpm.h"
 #include "pacmkr/core/error.h"
+#include <set>
 #include <httplib.h>
 #include <cassert>
 #include <csignal>
@@ -52,7 +53,7 @@ bool uses_system_root() { return false; }
 void reload() { assert(false); }
 std::string build_environment_snapshot() { return "isolated fixture"; }
 int install_sync_packages(const std::vector<std::string>&, const std::vector<std::string>&, bool) { return 0; }
-int install_files(const std::vector<std::string>& paths, bool) {
+int install_files(const std::vector<std::string>& paths, bool, const std::set<std::string>&) {
     installed_archives = paths;
     return install_status;
 }

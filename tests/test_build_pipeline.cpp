@@ -2,6 +2,7 @@
 #include "pacmkr/build/artifact_cache.h"
 #include "pacmkr/backend/alpm.h"
 #include "pacmkr/core/error.h"
+#include <set>
 #include <cassert>
 #include <algorithm>
 #include <cstdlib>
@@ -35,7 +36,7 @@ int install_sync_packages(const std::vector<std::string>&, const std::vector<std
     ++dependency_checks;
     return 0;
 }
-int install_files(const std::vector<std::string>& files, bool) {
+int install_files(const std::vector<std::string>& files, bool, const std::set<std::string>&) {
     assert(getpid() == parent);
     ++installs;
     installed = files;

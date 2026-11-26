@@ -175,6 +175,7 @@ constexpr OptDef opts[] = {
     {"--resume", nullptr, true},
     {"--chroot", nullptr, true},
     {"--chroot-package", nullptr, true},
+    {"--dependency-package", nullptr, true},
     {"--build-jobs", nullptr, true},
     {"--fetch-jobs", nullptr, true},
     {"--install", nullptr, false},
@@ -519,6 +520,7 @@ Cli parse(int argc, char* argv[]) {
                         if (lf == "chroot") cli.chroot = path;
                         else cli.chroot_packages.push_back(path.string());
                     }
+                    else if (lf == "dependency-package") cli.dependency_packages.push_back(value);
                     else if (lf == "key")    cli.key = value;
                     else if (lf == "dir")    cli.dir = value;
                     else if (lf == "graphite") cli.graphite = parse_opt_mode(value);

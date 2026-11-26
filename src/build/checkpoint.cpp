@@ -50,6 +50,7 @@ json options_json(const cli::Cli& options) {
     result["config"] = options.config.empty() ? "" : fs::absolute(options.config).string();
     result["chroot"] = options.chroot.string();
     result["chroot_packages"] = options.chroot_packages;
+    result["dependency_packages"] = options.dependency_packages;
     return result;
 }
 cli::Cli options_from(const json& data) {
@@ -68,6 +69,7 @@ cli::Cli options_from(const json& data) {
     result.config = data.at("config").get<std::string>();
     result.chroot = data.at("chroot").get<std::string>();
     result.chroot_packages = data.at("chroot_packages").get<std::vector<std::string>>();
+    result.dependency_packages = data.at("dependency_packages").get<std::vector<std::string>>();
     return result;
 }
 json config_json(const config::Config& config) {

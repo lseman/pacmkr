@@ -218,6 +218,13 @@ int main() {
     assert(build("app", base / "app-checkout", true) != 0);
     if (inject_failure.joinable()) { inject_failure.request_stop(); inject_failure.join(); }
     assert((cli({"-Q", "actual-one"}) == 0) == !clean);
+    if (!clean) {
+        // AUR packages installed only to satisfy the plan are dependencies.
+        assert(cli({"-Qdq"}) == 0);
+        const auto dependencies = read(diagnostic);
+        assert(dependencies.find("actual-one\n") != std::string::npos);
+        assert(dependencies.find("actual-two\n") != std::string::npos);
+    }
     if (clean) {
         assert(cli({"-Q", "target-only"}) != 0);
         assert(cli({"-Q", "host-only-provider"}) == 0);
@@ -305,6 +312,19 @@ int main() {
         assert(read(checkouts / "unrelated/notes") == "not pacmkr's to delete\n");
         assert(fs::is_regular_file(checkouts / "tool-user/PKGBUILD"));
         assert(fs::is_regular_file(checkouts / "helper/PKGBUILD"));
+        // Without removal the helper stays, recorded as a dependency.
+        assert(cli({"-R", "--noconfirm", "tool-user"}) == 0);
+        fs::remove_all(base / "old-tool-user");
+        install_old("tool-user");
+        for (const auto& entry : fs::directory_iterator(base / "packages")) fs::remove(entry.path());
+        std::erase(upgrade, "--rmdeps");
+        const auto kept = cli(upgrade);
+        if (kept != 0) std::cerr << read(diagnostic);
+        assert(kept == 0);
+        assert(cli({"-Qdq"}) == 0);
+        const auto reasons = read(diagnostic);
+        assert(reasons.find("helper\n") != std::string::npos);
+        assert(reasons.find("tool-user\n") == std::string::npos);
     }
     server.stop();
     serving.join();

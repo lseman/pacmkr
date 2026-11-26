@@ -38,6 +38,7 @@ struct Cli {
     std::filesystem::path chroot;         // --chroot DIR: Arch devtools root/copy layout
     std::vector<std::string> chroot_packages; // --chroot-package FILE; prior stages are added internally
     std::filesystem::path chroot_manifest;   // Internal, unique result channel for a build worker
+    std::vector<std::string> dependency_packages; // Internal, --dependency-package NAME: new installs are dependencies
     unsigned int build_jobs{4};
     unsigned int fetch_jobs{4};
     bool install{false};                  // -i

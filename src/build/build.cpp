@@ -73,7 +73,8 @@ int install_archives_impl(const std::vector<std::string>& archives, const cli::C
         }
     };
     if (geteuid() == 0 || !alpm::uses_system_root()) {
-        const auto status = alpm::install_files(archives, cli.noconfirm);
+        const auto status = alpm::install_files(archives, cli.noconfirm,
+            {cli.dependency_packages.begin(), cli.dependency_packages.end()});
         if (status == 0) record_installed();
         return status;
     }
@@ -84,6 +85,10 @@ int install_archives_impl(const std::vector<std::string>& archives, const cli::C
     if (!cli.config.empty()) {
         command.push_back("--config");
         command.push_back(fs::absolute(cli.config).string());
+    }
+    for (const auto& name : cli.dependency_packages) {
+        command.push_back("--dependency-package");
+        command.push_back(name);
     }
     command.push_back("--");
     command.insert(command.end(), archives.begin(), archives.end());

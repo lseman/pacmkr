@@ -56,14 +56,15 @@ struct Fixture {
 
     bool installed(const std::string& name) const { return run({"-Q", name}).first == 0; }
 
-    fs::path archive(const std::string& name, const std::string& metadata = {}) const {
-        const auto content = base / ("content-" + name);
+    fs::path archive(const std::string& name, const std::string& metadata = {},
+                     const std::string& version = "1.0-1") const {
+        const auto content = base / ("content-" + name + "-" + version);
         fs::create_directories(content / "usr/share" / name);
         std::ofstream(content / "usr/share" / name / "file") << name << '\n';
         std::ofstream(content / ".PKGINFO")
-            << "pkgname = " << name << "\npkgbase = " << name << "\npkgver = 1.0-1\n"
+            << "pkgname = " << name << "\npkgbase = " << name << "\npkgver = " << version << "\n"
             << "pkgdesc = fixture\nbuilddate = 1\npackager = tests\nsize = 4\narch = any\n" << metadata;
-        auto package = pacmkr::package::Package::make(name, "1.0-1", "any", base);
+        auto package = pacmkr::package::Package::make(name, version, "any", base);
         package.create_archive(content);
         return package.dest;
     }
@@ -155,6 +156,25 @@ int main() {
     assert(fixture.run({"-R", "--noconfirm", "held-name", "held-grouped", "held-glob-one", "moving"}).first == 0);
     fs::remove(base / "xdg-cache/pacmkr/aur-cache.json");
 
+    // ─── --noconfirm takes pacman's default answers ──────────────
+    assert(fixture.run({"-U", "--noconfirm", "--", fixture.archive("stable").string()}).first == 0);
+    const auto conflict = fixture.run({"-U", "--noconfirm", "--",
+        fixture.archive("rival", "conflict = stable\n").string()});
+    assert(conflict.first != 0 && fixture.installed("stable") && !fixture.installed("rival"));
+    assert(conflict.second.find("rival conflicts with stable") != std::string::npos);
+    // An unresolvable target fails the transaction instead of being dropped.
+    const auto unresolved = fixture.run({"-U", "--noconfirm", "--",
+        fixture.archive("broken", "depend = nowhere>=2\n").string(), fixture.archive("fine").string()});
+    assert(unresolved.first != 0 && !fixture.installed("broken") && !fixture.installed("fine"));
+    assert(unresolved.second.find("broken requires nowhere>=2") != std::string::npos);
+    assert(fixture.run({"-R", "--noconfirm", "stable"}).first == 0);
+
+    // The elevated transaction receives dependency names on its command line.
+    assert(fixture.run({"-U", "--noconfirm", "--dependency-package", "helper", "--",
+        fixture.archive("helper").string(), fixture.archive("wanted").string()}).first == 0);
+    assert((fixture.lines({"-Qdq"}) == std::set<std::string>{"helper"}));
+    assert(fixture.run({"-R", "--noconfirm", "helper", "wanted"}).first == 0);
+
     // ─── --rmdeps removes only what the run made unnecessary ─────
     const auto tools = base / "tools";
     const auto build_dir = base / "build";
@@ -199,7 +219,21 @@ int main() {
     const auto plain = fixture.run(build);
     if (plain.first != 0) std::cerr << plain.second;
     assert(plain.first == 0 && fixture.installed("built"));
-    for (const std::string name : {"compiler", "compiler-library", "runtime"}) assert(fixture.installed(name));
+    // Synced dependencies are recorded as such; the requested package is not.
+    assert((fixture.lines({"-Qdq"}) ==
+            std::set<std::string>{"bystander", "compiler", "compiler-library", "runtime"}));
+    assert(fixture.run({"-R", "--noconfirm", "built", "runtime", "compiler", "compiler-library"}).first == 0);
+    // Upgrading an explicitly installed package for a build keeps it explicit.
+    assert(fixture.run({"-U", "--noconfirm", "--",
+        fixture.archive("compiler-library", {}, "0.9-1").string(),
+        fixture.archive("compiler", "depend = compiler-library\n", "0.9-1").string()}).first == 0);
+    std::ofstream(build_dir / "PKGBUILD") <<
+        "pkgname=built\npkgver=1.0\npkgrel=1\narch=('any')\n"
+        "depends=('runtime')\nmakedepends=('compiler>=1.0')\npackage() { :; }\n";
+    const auto raised = fixture.run(build);
+    if (raised.first != 0) std::cerr << raised.second;
+    assert(raised.first == 0 && fixture.lines({"-Q", "compiler"}).contains("compiler 1.0-1"));
+    assert(fixture.lines({"-Qeq"}).contains("compiler"));
     assert(fixture.run({"-R", "--noconfirm", "built", "runtime", "compiler", "compiler-library"}).first == 0);
     auto with_removal = build;
     with_removal.push_back("--rmdeps");
@@ -223,6 +257,18 @@ int main() {
     assert(rejected.first != 0 && rejected.second.find("--rmdeps cannot be combined") != std::string::npos);
     fs::current_path(previous);
     assert(setenv("PATH", old_path.c_str(), 1) == 0);
+
+    // Replacements are accepted by default, as pacman does.
+    assert(fixture.run({"-U", "--noconfirm", "--", fixture.archive("predecessor").string()}).first == 0);
+    const auto successor = fixture.archive("successor", "replaces = predecessor\n");
+    fs::copy_file(successor, repository / successor.filename());
+    assert(std::system(("repo-add '" + (repository / "fixture.db.tar.gz").string() + "' '" +
+        (repository / successor.filename()).string() + "' >/dev/null 2>&1").c_str()) == 0);
+    fs::copy_file(repository / "fixture.db.tar.gz", base / "db/sync/fixture.db",
+                  fs::copy_options::overwrite_existing);
+    const auto replaced = fixture.run({"--native-repo-upgrade", "-Su", "--noconfirm"});
+    if (replaced.first != 0) std::cerr << replaced.second;
+    assert(replaced.first == 0 && fixture.installed("successor") && !fixture.installed("predecessor"));
 
     fs::remove_all(base);
     std::cout << "package policy checks passed\n";

@@ -2,6 +2,7 @@
 #include "pacmkr/build/checkpoint.h"
 #include "pacmkr/backend/alpm.h"
 #include "pacmkr/core/error.h"
+#include <set>
 #include <json.hpp>
 #include <algorithm>
 #include <cassert>
@@ -64,7 +65,7 @@ int install_sync_packages(const std::vector<std::string>&, const std::vector<std
     assert(getpid() == parent);
     return 0;
 }
-int install_files(const std::vector<std::string>& archives, bool) {
+int install_files(const std::vector<std::string>& archives, bool, const std::set<std::string>&) {
     assert(getpid() == parent);
     for (const auto& path : archives) {
         const auto package = load_package_file(path);
