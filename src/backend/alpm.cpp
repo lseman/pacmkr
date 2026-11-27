@@ -246,11 +246,10 @@ static void download_callback(void*, const char* filename,
 
     // For database files, show a short display name (strip .db/.db.sig)
     std::string display = raw;
-    if (!is_signature && raw.size() >= 4 && raw.compare(raw.size() - 4, 4, ".db") == 0) {
-        display = raw.substr(0, raw.size() - 4);
-    } else if (is_signature && raw.size() >= 8 &&
-               raw.compare(raw.size() - 8, 8, ".db.sig") == 0) {
-        display = raw.substr(0, raw.size() - 8);
+    if (!is_signature && raw.ends_with(".db")) {
+        display = raw.substr(0, raw.size() - 3);
+    } else if (is_signature && raw.ends_with(".db.sig")) {
+        display = raw.substr(0, raw.size() - 7);
     } else if (is_signature) {
         display = key;
     }
@@ -262,11 +261,13 @@ static void download_callback(void*, const char* filename,
                 grp.display_name = display;
             grp.started_files++;
             grp.files[raw];
+            const auto sum = grp.sum();
+            terminal::transfer(grp.display_name, sum.downloaded, sum.total);
             break;
         }
         case ALPM_DOWNLOAD_PROGRESS: {
             const auto* progress = static_cast<alpm_download_event_progress_t*>(data);
-            if (progress && progress->total > 0) {
+            if (progress) {
                 auto& grp = download_groups[key];
                 if (grp.display_name.empty()) grp.display_name = display;
                 auto& file = grp.files[raw];
@@ -377,8 +378,9 @@ static int commit_transaction() {
         }
         std::cout << "\nProceed with transaction? [Y/n] " << std::flush;
         std::string answer;
-        std::getline(std::cin, answer);
-        if (!answer.empty() && (answer[0] == 'n' || answer[0] == 'N')) {
+        // A closed input declines, whatever the default.
+        if (!std::getline(std::cin, answer) ||
+            (!answer.empty() && (answer[0] == 'n' || answer[0] == 'N'))) {
             alpm_list_free(data);
             throw alpm_error("transaction cancelled");
         }
@@ -561,7 +563,7 @@ static bool confirm(const std::string& question, bool no_confirm) {
         throw alpm_error(question + " (requires a terminal; pass --noconfirm)");
     std::cout << question << " [Y/n] " << std::flush;
     std::string answer;
-    std::getline(std::cin, answer);
+    if (!std::getline(std::cin, answer)) return false;
     return answer.empty() || (answer[0] != 'n' && answer[0] != 'N');
 }
 
@@ -761,58 +763,6 @@ void reload() {
     init(root, database, configuration);
 }
 
-PlanningDatabase::PlanningDatabase() {
-    namespace fs = std::filesystem;
-    if (!g_handle) throw alpm_error("libalpm not initialized");
-    root_ = alpm_option_get_root(g_handle);
-    database_ = alpm_option_get_dbpath(g_handle);
-    config_ = g_config_path;
-    const char* xdg = std::getenv("XDG_CACHE_HOME");
-    const char* home = std::getenv("HOME");
-    if ((!xdg || !*xdg) && (!home || !*home))
-        throw alpm_error("set HOME or XDG_CACHE_HOME to plan an upgrade");
-    // Kept per user and per real database so later refreshes are conditional.
-    const auto cache = xdg && *xdg ? fs::path(xdg) : fs::path(home) / ".cache";
-    const auto planning = cache / "pacmkr/planning" / std::to_string(std::hash<std::string>{}(database_));
-    fs::create_directories(planning / "sync");
-    if (!fs::is_symlink(planning / "local"))
-        fs::create_directory_symlink(fs::path(database_) / "local", planning / "local");
-    // Start from the system's copy whenever it is newer. Preserving its time
-    // keeps the conditional download honest.
-    if (const auto real = fs::path(database_) / "sync"; fs::is_directory(real)) {
-        for (const auto& entry : fs::directory_iterator(real)) {
-            const auto name = entry.path().filename().string();
-            if (!name.ends_with(".db") && !name.ends_with(".db.sig")) continue;
-            const auto copy = planning / "sync" / name;
-            const auto modified = fs::last_write_time(entry.path());
-            if (fs::exists(copy) && fs::last_write_time(copy) >= modified) continue;
-            fs::copy_file(entry.path(), copy, fs::copy_options::overwrite_existing);
-            fs::last_write_time(copy, modified);
-        }
-    }
-    shutdown();
-    try {
-        init(root_, planning.string() + "/", config_);
-        auto* databases = alpm_get_syncdbs(g_handle);
-        if (databases && alpm_db_update(g_handle, databases, 0) < 0)
-            throw alpm_error(last_error("cannot refresh databases to plan the upgrade"));
-    } catch (...) {
-        restore();
-        throw;
-    }
-}
-
-PlanningDatabase::~PlanningDatabase() { restore(); }
-
-void PlanningDatabase::restore() noexcept {
-    try {
-        shutdown();
-        init(root_, database_, config_);
-    } catch (const std::exception& e) {
-        std::cerr << "error: cannot reopen the package database: " << e.what() << '\n';
-    }
-}
-
 void shutdown() {
     if (g_handle) { alpm_release(g_handle); g_handle = nullptr; }
     g_hold_packages.clear();
@@ -830,11 +780,7 @@ int refresh_databases(bool force) {
     auto* databases = alpm_get_syncdbs(g_handle);
     if (!databases) return 0;
 
-    for (auto* item = databases; item; item = item->next) {
-        auto* db = static_cast<alpm_db_t*>(item->data);
-        const char* name = db ? alpm_db_get_name(db) : nullptr;
-        terminal::info(std::string("Synchronizing ") + (name ? name : "repository"));
-    }
+    terminal::info("Refreshing repository databases");
 
     // Submit every sync database in one operation. libalpm schedules their
     // transfers concurrently up to the pacman.conf ParallelDownloads limit.

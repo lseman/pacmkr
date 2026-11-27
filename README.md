@@ -172,6 +172,17 @@ also evaluates metadata and verifies sources as your host user.
 Redirected output and `TERM=dumb` use plain progress messages without animated
 bars. Set `NO_COLOR=1` to disable colors while keeping terminal progress.
 
+### Reviewing AUR files
+
+Before an AUR recipe is evaluated, pacmkr shows what changed since the commit you
+last approved, or the complete files the first time. On a terminal the diff is
+colored and opens in `$PACMKR_PAGER`, else `$PAGER`, else `less -R`; quit the
+pager to reach the approval prompt. Set `PACMKR_PAGER=` to print it directly.
+
+Repository content cannot style or hide itself in the review: control characters,
+invalid UTF-8 and invisible or text-reordering characters are spelled out (for
+example `^[` or `<U+202E>`), and Git attributes cannot suppress a file's diff.
+
 ### Search behavior
 
 **Relevance and typo tolerance**: search uses field-weighted BM25 with corpus
@@ -471,11 +482,20 @@ CLI
     └── AUR operations ───► resolver ─► PKGBUILD ─► package ─► libalpm
 ```
 
-pacmkr keeps repository upgrades atomic: `pacmkr -Syu` resolves and reviews
-the AUR plan, then invokes one privileged native repository phase while the
-parent continues as the user. This
-avoids the partial-upgrade window created by splitting refresh and upgrade into
-separate commands.
+`pacmkr -Syu` refreshes the repository databases, resolves and reviews the AUR
+plan against them, then upgrades the repository packages while the parent
+continues as the user. `-y` also asks the AUR again instead of trusting cached
+answers. Packages change only after every AUR file has been reviewed.
+
+A problem with the AUR never holds back the system. If a dependency cannot be
+resolved, a fetch fails or a review is declined, all AUR updates are skipped,
+the repository upgrade still runs after its usual confirmation, and pacmkr exits
+with a nonzero status. If you interrupt the command or decline the repository
+upgrade after a refresh, run `pacmkr -Syu` again before installing anything
+else: installing against newer databases would be a partial upgrade.
+
+AUR recipes are cloned into `${XDG_CACHE_HOME:-~/.cache}/pacmkr/aur` unless
+`--aur-dir` or `aur_dir` names another directory.
 
 ## Project layout
 

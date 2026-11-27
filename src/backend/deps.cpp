@@ -24,7 +24,7 @@ namespace pacmkr::deps {
 // ─── Public API ──────────────────────────────────────────────────────
 
 bool is_dev_package(const std::string& pkgname) {
-    static const char* suffixes[] = {"-git", "-svn", "-hg", "-bzr", "-dev", "-latest", "-bin"};
+    static const char* suffixes[] = {"-git", "-svn", "-hg", "-bzr", "-cvs", "-darcs"};
     for (auto* suffix : suffixes) {
         if (pkgname.size() > strlen(suffix) &&
             pkgname.substr(pkgname.size() - strlen(suffix)) == suffix) {
@@ -83,14 +83,14 @@ void annotate_maintainers(const std::map<std::string, std::string>& current,
 }
 
 // Given the pre-collected foreign set, work out which packages have an AUR
-// update. Uses the on-disk cache when every name was checked recently;
-// otherwise issues one batch RPC query and records the outcome for next time.
+// update. Uses the on-disk cache when every name was checked recently and the
+// caller did not ask for a refresh; otherwise issues one batch RPC query and records the outcome for next time.
 // This function touches no libalpm state, so it is safe to run on a worker
 // thread while a transaction is in progress.
 std::vector<OutOfDatePkg> resolve_out_of_date(
     const std::vector<std::string>& foreign_names,
     const std::map<std::string, std::string>& installed_versions,
-    bool quiet) {
+    bool quiet, bool refresh) {
     std::vector<OutOfDatePkg> result;
     if (foreign_names.empty()) return result;
 
@@ -123,7 +123,7 @@ std::vector<OutOfDatePkg> resolve_out_of_date(
                               description_of(*entry), maintainer_of(*entry)});
         }
     }
-    if (all_known) {
+    if (all_known && !refresh) {
         if (!quiet) {
             std::cout << "==> Checked " << foreign_names.size()
                       << " foreign package(s) using cached AUR metadata\n";
@@ -207,7 +207,7 @@ void commit_maintainers(const std::vector<OutOfDatePkg>& packages) {
     if (dirty) maintainer::save(path, store);
 }
 
-std::future<std::vector<OutOfDatePkg>> detect_out_of_date_async() {
+std::future<std::vector<OutOfDatePkg>> detect_out_of_date_async(bool refresh) {
     std::vector<std::string> foreign_names;
     std::map<std::string, std::string> installed_versions;
     const bool ok = collect_foreign(foreign_names, installed_versions);
@@ -220,8 +220,8 @@ std::future<std::vector<OutOfDatePkg>> detect_out_of_date_async() {
 
     return std::async(std::launch::async,
         [names = std::move(foreign_names),
-         versions = std::move(installed_versions)]() {
-            return resolve_out_of_date(names, versions, /*quiet=*/true);
+         versions = std::move(installed_versions), refresh]() {
+            return resolve_out_of_date(names, versions, /*quiet=*/true, refresh);
         });
 }
 
@@ -229,7 +229,7 @@ std::vector<OutOfDatePkg> detect_out_of_date() {
     std::vector<std::string> foreign_names;
     std::map<std::string, std::string> installed_versions;
     if (!collect_foreign(foreign_names, installed_versions)) return {};
-    return resolve_out_of_date(foreign_names, installed_versions, /*quiet=*/false);
+    return resolve_out_of_date(foreign_names, installed_versions, /*quiet=*/false, /*refresh=*/false);
 }
 
 void print_upgrade_plan(const std::vector<OutOfDatePkg>& ootd) {

@@ -131,6 +131,19 @@ int main() {
     init();
     assert(search("star catalog").front().name == "delta"); // malformed generation also retains metadata
     shutdown();
+    // Cleanup removes only entries older than the threshold, under XDG_CACHE_HOME.
+    for (const auto* kind : {"aur", "logs"}) {
+        for (const auto* name : {"old", "recent"})
+            std::filesystem::create_directories(cache_path().parent_path() / kind / name);
+        std::filesystem::last_write_time(cache_path().parent_path() / kind / "old",
+            std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * 40));
+    }
+    const auto cleaned = cleanup_sources_and_logs(30);
+    assert(cleaned.sources_removed == 1 && cleaned.logs_removed == 1);
+    for (const auto* kind : {"aur", "logs"}) {
+        assert(!std::filesystem::exists(cache_path().parent_path() / kind / "old"));
+        assert(std::filesystem::exists(cache_path().parent_path() / kind / "recent"));
+    }
     if (previous_origin) setenv("PACMKR_AUR_ORIGIN", previous_origin->c_str(), 1);
     else unsetenv("PACMKR_AUR_ORIGIN");
     if (previous) assert(setenv("XDG_CACHE_HOME", previous->c_str(), 1) == 0);

@@ -81,7 +81,7 @@ struct Cli {
     bool no_review{false};                // --noreview: explicitly skip AUR file review
     std::optional<std::string> search;    // --search QUERY
     unsigned int limit{10};               // --limit N
-    std::filesystem::path aur_dir;        // --aur-dir DIR; empty means configured, else ./aur
+    std::filesystem::path aur_dir;        // --aur-dir DIR; empty means configured, else the cache
 
     // ─── Upgrade workflow ──────────────────────────────────────────
     bool refresh{false};                  // -u: upgrade AUR packages

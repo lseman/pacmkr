@@ -797,19 +797,12 @@ using namespace std::filesystem;
 /// Calculate age in days for a file/directory.
 static unsigned int age_in_days(const path& p) {
     std::error_code ec;
-    auto ftime = last_write_time(p, ec);
+    const auto modified = last_write_time(p, ec);
     if (ec) return 0;
-    
-    // Get current time as system_clock
-    auto now = std::chrono::system_clock::now();
-    
-    // Convert filesystem clock time_point to time_t, then to system_clock
-    auto ftime_sys = std::chrono::system_clock::from_time_t(
-        std::chrono::duration_cast<std::chrono::seconds>(
-            ftime.time_since_epoch()).count());
-    
-    auto age = std::chrono::duration_cast<std::chrono::days>(now - ftime_sys);
-    return static_cast<unsigned int>(age.count());
+    // Stay on the filesystem clock: its epoch differs from the system clock's.
+    const auto age = file_time_type::clock::now() - modified;
+    if (age <= file_time_type::duration::zero()) return 0;
+    return static_cast<unsigned int>(std::chrono::duration_cast<std::chrono::days>(age).count());
 }
 
 /// Estimate size of a directory recursively.
@@ -829,8 +822,7 @@ static std::uint64_t dir_size(const path& p) {
 CleanupStats cleanup_sources_and_logs(unsigned int max_age_days) {
     CleanupStats stats{};
     
-    const char* home = std::getenv("HOME");
-    const path cache_base = home ? path(home) / ".cache" / "pacmkr" : temp_directory_path() / "pacmkr";
+    const path cache_base = get_cache_path().parent_path();
     
     // Clean AUR source directories
     const path aur_dir = cache_base / "aur";

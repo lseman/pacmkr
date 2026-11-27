@@ -27,7 +27,13 @@ struct Review {
 /// returned. This function never sources or otherwise executes repository data.
 Review inspect(const std::filesystem::path& repository);
 
-/// Display the complete review and ask for explicit approval. `skip_review`
+/// The complete review as terminal-safe text. Control characters, invalid
+/// UTF-8 and invisible or reordering code points are spelled out, so repository
+/// data cannot hide or disguise itself. Color adds only pacmkr's own codes.
+std::string render(const Review& review, bool color);
+
+/// Display the complete review, through a pager on a terminal
+/// ($PACMKR_PAGER, else $PAGER, else less), and ask for explicit approval. `skip_review`
 /// is an explicit trust-policy override; --noconfirm deliberately does not
 /// bypass this prompt.
 bool confirm(const Review& review, bool skip_review);

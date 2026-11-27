@@ -35,7 +35,6 @@
 #include <sstream>
 #include <fstream>
 #include <thread>
-#include <httplib.h>
 #include <limits.h>
 #include <unistd.h>
 
@@ -51,6 +50,13 @@ int failure_status(const std::exception& exception) {
     const auto* problem = dynamic_cast<const error*>(&exception);
     const auto status = problem ? problem->exit_code() : 1;
     return status > 0 && status <= 255 ? status : 1;
+}
+
+/// Where recipes are cloned and reviewed. The default does not depend on the
+/// working directory, so checkouts and review history are found again.
+std::filesystem::path aur_checkout_dir(const cli::Cli& cli) {
+    return std::filesystem::absolute(cli.aur_dir.empty()
+        ? aur_cache::cache_path().parent_path() / "aur" : cli.aur_dir);
 }
 
 std::filesystem::path prepare_aur_package(const std::string& package,
@@ -866,28 +872,82 @@ int build_aur_stages(const deps::DepGraph& graph, const std::vector<std::string>
     return alpm::remove_new_dependencies(installed_before, requested, cli.noconfirm);
 }
 
+/// AUR work that is resolved, fetched and reviewed, ready to build.
+struct AurUpgrade {
+    std::vector<deps::OutOfDatePkg> updates;
+    deps::DepGraph graph;
+    std::vector<std::string> directories;
+    std::set<std::string> pgp_keys;
+};
+
+/// Prepare the AUR half of an upgrade without changing any package.
+AurUpgrade plan_aur_upgrade(const cli::Cli& cli) {
+    AurUpgrade plan;
+    plan.updates = deps::detect_out_of_date_async(cli.refresh_db).get();
+
+    // Filter dev packages if --nodevel is set
+    if (cli.nodevel)
+        std::erase_if(plan.updates, [](const auto& p) { return deps::is_dev_package(p.name); });
+
+    append_devel_updates(plan.updates, cli);
+    skip_ignored(plan.updates, &deps::OutOfDatePkg::aur_version, cli);
+    if (plan.updates.empty()) {
+        terminal::success("AUR packages are already current");
+        return plan;
+    }
+
+    terminal::section("AUR updates");
+    deps::print_upgrade_plan(plan.updates);
+
+    // Resolve dependencies for all out-of-date AUR packages
+    std::vector<std::string> names;
+    for (const auto& p : plan.updates) names.push_back(p.name);
+
+    plan.graph = deps::resolve(names, true, !cli.nocheck, false, provider_policy(cli));
+    plan.graph.print_plan(names);
+    require_no_ignored_builds(plan.graph, cli);
+    if (plan.graph.aur_count() == 0) return plan;
+
+    const auto aur_dir = aur_checkout_dir(cli);
+    std::filesystem::create_directories(aur_dir);
+
+    std::cout << "==> Building " << plan.graph.aur_count()
+              << " AUR package(s) in dependency order\n";
+
+    // Collect package directories (download PKGBUILDs on-demand)
+    plan.directories = prepare_aur_packages(plan.graph.build_order, aur_dir, cli);
+    for (const auto& directory : plan.directories) {
+        const auto recipe = pkgbuild::Pkgbuild::parse(std::filesystem::path(directory) / "PKGBUILD");
+        plan.pgp_keys.insert(recipe.validpgpkeys.begin(), recipe.validpgpkeys.end());
+    }
+    return plan;
+}
+
 int run_upgrade(const cli::Cli& cli) {
     WorkingDirectoryGuard cwd_guard;
     terminal::title("System upgrade");
+    terminal::LiveStatus upgrade_status("System upgrade");
 
-    terminal::section(cli.refresh_db
-        ? "Syncing databases & upgrading repositories"
-        : "Upgrading repository packages");
-
-    // Do not mutate the system until all AUR metadata has resolved and every
-    // changed build file has been reviewed. With -y, plan against a private
-    // refresh so dependencies resolve against what is about to be installed.
-    std::optional<alpm::PlanningDatabase> planning;
-    if (cli.refresh_db && geteuid() != 0) {
-        terminal::info("Refreshing a private copy of the databases for planning");
-        planning.emplace();
-    }
-    auto ootd_future = deps::detect_out_of_date_async();
-
-    auto upgrade_repositories = [&]() -> int {
-        planning.reset();  // Transactions use the system databases.
+    // Refresh once before planning so both AUR resolution and the repository
+    // transaction use current metadata. Package changes still wait for review.
+    if (cli.refresh_db) {
+        terminal::section("Repository databases");
         if (geteuid() != 0 && alpm::uses_system_root()) {
-            auto arguments = operations::repo_upgrade_args(cli.refresh_db, cli.noconfirm);
+            std::vector<std::string> arguments{"-Sy"};
+            if (!cli.config.empty()) {
+                arguments.push_back("--config");
+                arguments.push_back(std::filesystem::absolute(cli.config).string());
+            }
+            if (const int rc = process::privileged_self(std::move(arguments)); rc != 0) return rc;
+            alpm::reload();
+        } else {
+            alpm::refresh_databases();
+        }
+    }
+    auto upgrade_repositories = [&]() -> int {
+        terminal::section("Repository packages");
+        if (geteuid() != 0 && alpm::uses_system_root()) {
+            auto arguments = operations::repo_upgrade_args(false, cli.noconfirm);
             arguments.insert(arguments.begin(), "--native-repo-upgrade");
             if (!cli.config.empty()) {
                 arguments.push_back("--config");
@@ -900,109 +960,62 @@ int run_upgrade(const cli::Cli& cli) {
             if (result == 0) alpm::reload();
             return result;
         }
-        if (cli.refresh_db) alpm::refresh_databases();
         const int rc = alpm::system_upgrade(false, cli.noconfirm,
                                             cli.ignore, cli.ignoregroup, cli.overwrite);
         if (rc != 0)
             std::cerr << "error: repository upgrade failed with exit code " << rc << "\n";
-        else
-            terminal::success("Repository phase complete");
         return rc;
     };
 
-    // Step 3: Collect the AUR out-of-date results started before the transaction.
-    std::vector<deps::OutOfDatePkg> ootd;
+    // All AUR trust decisions are complete before the first package changes.
+    // A problem there skips the AUR updates, never the repository upgrade.
+    terminal::section("AUR packages");
+    std::optional<AurUpgrade> aur_upgrade;
+    int aur_failure = 0;
     try {
-        ootd = ootd_future.get();
-    } catch (const std::exception& e) {
-        std::cerr << "error: cannot create a complete upgrade plan: " << e.what() << "\n";
-        return 1;
-    }
-
-    // Filter dev packages if --nodevel is set
-    if (cli.nodevel) {
-        ootd.erase(std::remove_if(ootd.begin(), ootd.end(),
-            [](const deps::OutOfDatePkg& p) { return deps::is_dev_package(p.name); }),
-            ootd.end());
-    }
-
-    append_devel_updates(ootd, cli);
-    skip_ignored(ootd, &deps::OutOfDatePkg::aur_version, cli);
-
-    if (ootd.empty()) {
-        terminal::success("AUR packages are already current");
-        if (const int rc = upgrade_repositories(); rc != 0) return rc;
-        std::cout << "\n";
-        terminal::success("System upgrade complete");
-        return 0;
-    }
-
-    terminal::section("AUR updates");
-    deps::print_upgrade_plan(ootd);
-
-    // Resolve dependencies for all out-of-date AUR packages
-    std::vector<std::string> names;
-    for (auto& p : ootd) names.push_back(p.name);
-
-    int aur_count = static_cast<int>(ootd.size());
-    const auto aur_dir = std::filesystem::absolute(
-        cli.aur_dir.empty() ? std::filesystem::path{"aur"} : cli.aur_dir);
-
-    try {
-        auto graph = deps::resolve(names, true, !cli.nocheck, false, provider_policy(cli));
-        graph.print_plan(names);
-        require_no_ignored_builds(graph, cli);
-
-        if (graph.aur_count() == 0) {
-            const int rc = upgrade_repositories();
-            if (rc == 0) deps::commit_maintainers(ootd);
-            return rc;
-        }
-
-        std::filesystem::create_directories(aur_dir);
-
-        std::cout << "==> Building " << graph.aur_count()
-                  << " AUR package(s) in dependency order\n";
-
-        // Collect package directories (download PKGBUILDs on-demand)
-        const auto pkg_dirs = prepare_aur_packages(graph.build_order, aur_dir, cli);
-        // Collect PGP keys from PKGBUILDs before building
-        std::set<std::string> all_pgp_keys;
-        for (size_t i = 0; i < graph.build_order.size(); ++i) {
-            const std::filesystem::path pkg_dir = pkg_dirs.at(i);
-
-            // Parse PKGBUILD to collect validpgpkeys
-            auto pg = pkgbuild::Pkgbuild::parse(pkg_dir / "PKGBUILD");
-            for (auto& k : pg.validpgpkeys) {
-                all_pgp_keys.insert(k);
-            }
-
-        }
-
-        // All trust decisions are complete before the first system mutation.
-        if (const int rc = upgrade_repositories(); rc != 0) return rc;
-
-        // Auto-fetch PGP keys if --pgpfetch is set
-        if (cli.pgp_fetch && !all_pgp_keys.empty()) {
-            std::cout << "==> Checking for missing PGP keys...\n";
-            std::vector<std::string> keys(all_pgp_keys.begin(), all_pgp_keys.end());
-            int rc = pgp::fetch_keys(keys);
-            if (rc != 0) {
-                std::cerr << "warning: some PGP keys could not be fetched (continuing build)\n";
-            }
-        }
-
-        if (const int rc = build_aur_stages(graph, pkg_dirs, cli); rc != 0) return rc;
-        if (!cli.keep_src && cli.clean_after) {
-            for (const auto& directory : pkg_dirs) std::filesystem::remove_all(directory);
-        }
-    } catch (const std::exception& e) {
-        std::cerr << "error: AUR build failed: " << e.what() << "\n";
+        aur_upgrade = plan_aur_upgrade(cli);
+    } catch (const cancelled_error& e) {
+        std::cerr << "error: " << e.what() << "\n";
         return failure_status(e);
+    } catch (const std::exception& e) {
+        aur_failure = failure_status(e);
+        std::cerr << "error: cannot upgrade AUR packages: " << e.what() << "\n";
+        terminal::warning("Skipping AUR updates; continuing with repository packages");
     }
 
-    deps::commit_maintainers(ootd);
-    std::cout << "==> Upgrade complete. Repos: 0, AUR: " << aur_count << "\n";
+    if (const int rc = upgrade_repositories(); rc != 0) return rc;
+    if (!aur_upgrade) {
+        upgrade_status.finish(false, "AUR updates were skipped; see the error above");
+        return aur_failure;
+    }
+
+    auto& plan = *aur_upgrade;
+    if (plan.graph.aur_count() != 0) {
+        try {
+            // Auto-fetch PGP keys if --pgpfetch is set
+            if (cli.pgp_fetch && !plan.pgp_keys.empty()) {
+                std::cout << "==> Checking for missing PGP keys...\n";
+                std::vector<std::string> keys(plan.pgp_keys.begin(), plan.pgp_keys.end());
+                int rc = pgp::fetch_keys(keys);
+                if (rc != 0) {
+                    std::cerr << "warning: some PGP keys could not be fetched (continuing build)\n";
+                }
+            }
+
+            if (const int rc = build_aur_stages(plan.graph, plan.directories, cli); rc != 0) return rc;
+            if (!cli.keep_src && cli.clean_after) {
+                for (const auto& directory : plan.directories) std::filesystem::remove_all(directory);
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "error: AUR build failed: " << e.what() << "\n";
+            return failure_status(e);
+        }
+    }
+
+    deps::commit_maintainers(plan.updates);
+    std::cout << "\n";
+    upgrade_status.finish(true, plan.graph.aur_count() == 0 ? std::string{"System upgrade complete"}
+        : "System upgrade complete · " + std::to_string(plan.updates.size()) + " AUR package(s) updated");
     return 0;
 }
 
@@ -1023,7 +1036,7 @@ int run_upgrade_dry_run(const cli::Cli& cli) {
     }
 
     // AUR out-of-date check
-    auto ootd_future = deps::detect_out_of_date_async();
+    auto ootd_future = deps::detect_out_of_date_async(cli.refresh_db);
     
     // Wait for AUR check to complete (it runs on a background thread)
     std::vector<deps::OutOfDatePkg> ootd;
@@ -1169,8 +1182,7 @@ int run_aur_build(cli::Cli cli) {
         return 1;
     }
 
-    const auto aur_dir = std::filesystem::absolute(
-        cli.aur_dir.empty() ? std::filesystem::path{"aur"} : cli.aur_dir);
+    const auto aur_dir = aur_checkout_dir(cli);
     std::filesystem::create_directories(aur_dir);
 
     if (cli.aur_deps || !cli.provider_choices.empty()) {
@@ -1238,8 +1250,7 @@ int run_sync_install(const cli::Cli& cli) {
     // Fetch and review all AUR files before the first system mutation.
     std::vector<std::string> aur_package_dirs;
     std::optional<deps::DepGraph> aur_graph;
-    const auto aur_dir = std::filesystem::absolute(
-        cli.aur_dir.empty() ? std::filesystem::path{"aur"} : cli.aur_dir);
+    const auto aur_dir = aur_checkout_dir(cli);
     if (!aur_pkgs.empty()) {
         build::require_unprivileged();
         std::filesystem::create_directories(aur_dir);
@@ -1759,37 +1770,11 @@ int main(int argc, char* argv[]) {
             alpm::shutdown();
             return result;
         } else if (cli.getpkgbuild && !cli.packages.empty()) {
-            // -G: Download PKGBUILD from AUR
-            for (auto& pkgname : cli.packages) {
-                std::cout << "==> Downloading PKGBUILD for " << pkgname << "\n";
-                auto info = aur::fetch(pkgname);
-                if (!info.pkgname.empty()) {
-                    std::string aur_dir = cli.aur_dir.empty() ? "aur" : cli.aur_dir.string();
-                    std::string base_dir = aur_dir + "/" + info.pkgname;
-
-                    // Create directory
-                    std::filesystem::create_directories(base_dir);
-
-                    // Download PKGBUILD using cpp-httplib
-                    httplib::Client cli_aur("aur.archlinux.org");
-                    cli_aur.set_max_timeout(30000);
-
-                    auto res = cli_aur.Get("/cgit/aur.git/plain/PKGBUILD?h=" + info.pkgname);
-                    if (res && res->status == 200) {
-                        std::string pkgbuild_path = base_dir + "/PKGBUILD";
-                        std::ofstream out(pkgbuild_path, std::ios::binary);
-                        out << res->body;
-                        out.close();
-                        std::cout << "==> PKGBUILD downloaded to " << pkgbuild_path << "\n";
-                    } else {
-                        std::cerr << "error: failed to download PKGBUILD for " << pkgname << "\n";
-                        return 1;
-                    }
-                } else {
-                    std::cerr << "error: package '" << pkgname << "' not found in AUR\n";
-                    return 1;
-                }
-            }
+            // -G: clone recipes without evaluating or building them.
+            const std::filesystem::path destination = cli.aur_dir.empty() ? "aur" : cli.aur_dir;
+            for (const auto& recipe : aur::download_pkgbuilds(cli.packages, destination,
+                                                              static_cast<int>(cli.fetch_jobs)))
+                terminal::success("PKGBUILD downloaded to " + recipe.string());
             alpm::shutdown();
             return 0;
         } else if (cli.cleanup) {

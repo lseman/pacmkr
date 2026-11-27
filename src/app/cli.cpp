@@ -697,7 +697,7 @@ void print_help() {
         "      --noreview            Explicitly skip review of AUR file changes\n"
         "      --search QUERY        Search AUR packages\n"
         "      --limit N             Limit search results (default: 10)\n"
-        "      --aur-dir DIR         AUR clone directory (default: ./aur)\n"
+        "      --aur-dir DIR         AUR clone directory (default: ~/.cache/pacmkr/aur)\n"
         "  -u, --refresh             Upgrade out-of-date AUR packages\n"
         "\n"
         "Local Build (pacmkr-specific):\n"

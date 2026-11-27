@@ -211,6 +211,17 @@ int main() {
             "--polly=no", "--graphite=no", "--provider", "virtual=actual-one", "virtual"}) == 0);
         assert(fs::is_regular_file(base / "configured-checkout/split-recipe/PKGBUILD"));
         fs::remove(configuration);
+        // Without either, the checkout lives in the cache, not the working directory.
+        assert(cli({"--aur", "--noreview", "--noconfirm", "--nodeps", "--force", "--lto=no", "--mold=no",
+            "--polly=no", "--graphite=no", "--provider", "virtual=actual-one", "virtual"}) == 0);
+        assert(fs::is_regular_file(base / "xdg-cache/pacmkr/aur/split-recipe/PKGBUILD"));
+        // -G clones from the configured origin, also into a leftover empty directory.
+        fs::create_directories(base / "fetched/split-recipe");
+        const auto fetched = cli({"-G", "--aur-dir", (base / "fetched").string(), "actual-one"});
+        if (fetched != 0) std::cerr << read(diagnostic);
+        assert(fetched == 0);
+        assert(fs::is_regular_file(base / "fetched/split-recipe/PKGBUILD"));
+        assert(fs::is_directory(base / "fetched/split-recipe/.git"));
     }
     if (clean) {
         fs::create_directory(base / "host-provider");
@@ -316,6 +327,7 @@ int main() {
         held.insert(held.end(), {"--ignore", "helper"});
         assert(cli(held) != 0);
         assert(read(diagnostic).find("'helper' is ignored, but this upgrade needs to rebuild it") != std::string::npos);
+        assert(read(diagnostic).find("Skipping AUR updates") != std::string::npos);
         assert(!fs::exists(checkouts / "tool-user"));
         assert(cli({"-R", "--noconfirm", "helper"}) == 0);
         const auto upgraded = cli(upgrade);
@@ -364,19 +376,25 @@ int main() {
         std::ofstream(base / "pacman.conf", std::ios::app)
             << "[binary]\nServer = file://" << binaries.string() << "\n";
         install_old("needs-repo");
+        install_old("placeholder");
         for (const auto& entry : fs::directory_iterator(base / "packages")) fs::remove(entry.path());
         upgrade.front() = "-Syu";
-        // Declining the review must leave the system databases untouched.
+        // A refused review skips the AUR updates but still upgrades the system.
         auto unreviewed = upgrade;
         std::erase(unreviewed, "--noreview");
         const auto stale = read(db / "sync/binary.db");
         assert(cli(unreviewed) != 0);
         assert(read(diagnostic).find("AUR review requires a terminal") != std::string::npos);
-        assert(read(db / "sync/binary.db") == stale);
+        assert(read(diagnostic).find("Skipping AUR updates") != std::string::npos);
+        assert(read(db / "sync/binary.db") != stale);
+        assert(cli({"-Q", "placeholder"}) == 0);
+        assert(read(diagnostic).find("placeholder 1-1") != std::string::npos);
+        assert(cli({"-Q", "needs-repo"}) == 0);
+        assert(read(diagnostic).find("needs-repo 0.5-1") != std::string::npos);
+        assert(cli({"-Q", "repo-only"}) != 0);
         const auto fresh = cli(upgrade);
         if (fresh != 0) std::cerr << read(diagnostic);
         assert(fresh == 0);
-        assert(read(db / "sync/binary.db") != stale);
         assert(cli({"-Q", "needs-repo"}) == 0);
         assert(read(diagnostic).find("needs-repo 1-1") != std::string::npos);
         assert(cli({"-Qdq"}) == 0);

@@ -16,10 +16,10 @@ namespace pacmkr::terminal {
 namespace {
 std::mutex output_mutex;
 
-// True while an interactive live line has been drawn but not yet terminated
-// with a newline. Any other output must break the line first. Guarded by
-// output_mutex.
+// Live output cursor state, guarded by output_mutex. Transfer rows end in
+// newlines; other live output leaves the cursor on an unfinished line.
 bool live_line_open = false;
+std::size_t live_transfer_rows = 0;
 
 bool color_enabled() {
     static const bool enabled = [] {
@@ -45,6 +45,11 @@ double now_seconds() {
 
 // Move off an open live line (clearing it). Call with output_mutex held.
 void end_live_line() {
+    if (live_transfer_rows) {
+        for (std::size_t i = 0; i < live_transfer_rows; ++i)
+            std::cout << "\033[1A\r\033[2K";
+        live_transfer_rows = 0;
+    }
     if (!live_line_open) return;
     std::cout << "\r\033[2K" << std::flush;
     live_line_open = false;
@@ -60,9 +65,19 @@ struct Transfer {
     double start{0};
     double last_draw{0};
     RateMeter meter;
+    std::string row;
 };
 std::map<std::string, Transfer> transfers;
-std::string live_owner;  // label currently drawing the live transfer line
+// All transfer state and cursor movement are guarded by output_mutex.
+void draw_transfers() {
+    end_live_line();
+    for (const auto& [label, transfer] : transfers) {
+        if (transfer.row.empty()) continue;
+        std::cout << transfer.row << "\n";
+        ++live_transfer_rows;
+    }
+    std::cout << std::flush;
+}
 }
 
 // ─── Formatting helpers ─────────────────────────────────────────────
@@ -184,17 +199,21 @@ void title(const std::string& text) {
     std::lock_guard<std::mutex> lock(output_mutex);
     if (!interactive()) { std::cout << "==> " << text << "\n"; return; }
     end_live_line();
-    std::cout << "\n" << cyan() << "  ◆ " << text << reset() << "\n"
-              << dim();
-    for (std::size_t i = 0; i < std::min<std::size_t>(display_width(text) + 4, 60); ++i) std::cout << "─";
-    std::cout << reset() << "\n";
+    std::cout << "\n  " << cyan() << "pacmkr" << reset() << dim() << " / " << reset()
+              << bold() << truncate(text, static_cast<std::size_t>(std::max(1, width() - 12)))
+              << reset() << "\n";
 }
 
 void section(const std::string& text) {
     std::lock_guard<std::mutex> lock(output_mutex);
     if (!interactive()) { std::cout << "==> " << text << "\n" << std::flush; return; }
     end_live_line();
-    std::cout << "\n" << cyan() << ":: " << reset() << bold() << text << reset() << "\n";
+    const int available = std::max(1, width() - 5);
+    const auto heading = truncate(text, static_cast<std::size_t>(available));
+    std::cout << "\n  " << bold() << heading << reset() << "  " << dim();
+    const int rule = std::min(60, width() - 1) - 4 - static_cast<int>(display_width(heading));
+    for (int i = 0; i < rule; ++i) std::cout << "─";
+    std::cout << reset() << "\n" << std::flush;
 }
 
 void info(const std::string& text) {
@@ -277,6 +296,7 @@ void progress(const std::string& label, int percent, std::size_t current,
         if (done) std::cout << "   " << label << ": " << (suffix.empty() ? "done" : suffix) << "\n";
         return;
     }
+    if (live_transfer_rows) end_live_line();
     if (width() < 60) {
         const std::string summary = (total ? "[" + std::to_string(current) + "/" +
             std::to_string(total) + "] " : "") + label + "  " +
@@ -338,30 +358,34 @@ void transfer(const std::string& label, std::uint64_t downloaded, std::uint64_t 
                 summary += "  " + format_rate(static_cast<double>(downloaded) / elapsed);
         }
         transfers.erase(label);
-        const bool owner = live_owner == label;
-        if (owner) live_owner.clear();
         if (!interactive()) { std::cout << "   " << label << ": " << summary << "\n"; return; }
         // A completed background transfer must start on its own line too.
         end_live_line();
         const bool failed = status == "failed";
-        const int label_col = std::min(24, std::max(10, width() / 4));
-        std::cout << (failed ? red() : green()) << (failed ? "   ✗ " : "   ✓ ") << reset()
-                  << pad_to(truncate(label, label_col - 2), label_col - 2) << "  "
-                  << (status == "up to date" || status == "no signature" ? dim() : "")
-                  << summary << reset() << "\n" << std::flush;
+        const bool current = status == "up to date";
+        const bool unsigned_repo = status == "no signature";
+        const int room = std::max(1, width() - 8);
+        const int result_room = std::max(1, room - std::min(26, std::max(8, width() / 4)));
+        const auto result = truncate(summary, static_cast<std::size_t>(result_room));
+        const int label_col = std::max(1, std::min(26, room - static_cast<int>(display_width(result))));
+        std::cout << (failed ? red() : unsigned_repo ? yellow() : current ? dim() : green())
+                  << (failed ? "   ✗ " : unsigned_repo ? "   ! " : current ? "   · " : "   ✓ ") << reset()
+                  << pad_to(truncate(label, static_cast<std::size_t>(label_col)), label_col) << "  "
+                  << (current ? dim() : unsigned_repo ? yellow() : "")
+                  << result << reset() << "\n";
+        draw_transfers();
         return;
     }
 
     if (!interactive()) return;
-    if (live_owner.empty()) live_owner = label;
-    if (live_owner != label) return;                       // someone else is drawing
     if (now - t.last_draw < 0.05) return;                  // throttle redraws
     t.last_draw = now;
 
+    std::ostringstream row;
     if (width() < 60) {
         const std::string summary = label + "  " + (total ? format_pair(downloaded, total) : format_bytes(downloaded));
-        std::cout << "\r\033[2K" << truncate(summary, static_cast<std::size_t>(width() - 1)) << std::flush;
-        live_line_open = true;
+        t.row = truncate(summary, static_cast<std::size_t>(width() - 1));
+        draw_transfers();
         return;
     }
 
@@ -394,9 +418,9 @@ void transfer(const std::string& label, std::uint64_t downloaded, std::uint64_t 
     if (bar_room() < 10) with_sizes = false;
     const int bar_cells = std::max(6, std::min(32, bar_room()));
 
-    std::cout << "\r\033[2K   " << pad_to(truncate(label, label_col), label_col) << "  ";
+    row << "   " << pad_to(truncate(label, label_col), label_col) << "  ";
     if (total) {
-        std::cout << cyan() << render_bar(fraction, bar_cells) << reset() << " "
+        row << cyan() << render_bar(fraction, bar_cells) << reset() << " "
                   << std::right << std::setw(3) << percent << "%";
     } else {
         // Unknown size: bouncing marker.
@@ -404,10 +428,11 @@ void transfer(const std::string& label, std::uint64_t downloaded, std::uint64_t 
         const int idx = pos < bar_cells ? pos : (bar_cells * 2 - 2 - pos);
         std::string bar;
         for (int i = 0; i < bar_cells; ++i) bar += (i == idx ? "█" : "░");
-        std::cout << cyan() << bar << reset();
+        row << cyan() << bar << reset();
     }
-    std::cout << dim() << tail(with_eta, with_sizes) << reset() << std::flush;
-    live_line_open = true;
+    row << dim() << tail(with_eta, with_sizes) << reset();
+    t.row = row.str();
+    draw_transfers();
 }
 
 // ─── LiveStatus ─────────────────────────────────────────────────────

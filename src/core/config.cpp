@@ -38,6 +38,14 @@ std::string strip_quotes(const std::string &s) {
   return t;
 }
 
+/// Expand a leading "~", which no shell does for values read from a file.
+std::filesystem::path expand_home(const std::string &s) {
+  const char *home = std::getenv("HOME");
+  if (home && (s == "~" || s.starts_with("~/")))
+    return std::filesystem::path{home + s.substr(1)};
+  return s;
+}
+
 std::vector<std::string> parse_array(const std::string &s) {
   auto t = trim(s);
   if (t.size() >= 2 && t.front() == '(' && t.back() == ')') {
@@ -128,7 +136,7 @@ UserConfig UserConfig::from_file(const std::filesystem::path &path) {
     auto value = trim(t.substr(eq + 1));
 
     if (key == "aur_dir")
-      cfg.aur_dir = strip_quotes(value);
+      cfg.aur_dir = expand_home(strip_quotes(value));
     else if (key == "sync_deps")
       cfg.sync_deps = parse_bool(value);
     else if (key == "install")

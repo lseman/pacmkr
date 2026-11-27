@@ -1,5 +1,6 @@
 BUILD_DIR ?= build
 BUILD_TYPE ?= Release
+BUILD_TESTS ?= OFF
 PREFIX ?= /usr
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 
@@ -11,11 +12,12 @@ configure:
 	cmake -S . -B "$(BUILD_DIR)" \
 		-DCMAKE_BUILD_TYPE="$(BUILD_TYPE)" \
 		-DCMAKE_INSTALL_PREFIX="$(PREFIX)" \
-		-DPACMKR_BUILD_TESTS=ON
+		-DPACMKR_BUILD_TESTS="$(BUILD_TESTS)"
 
 build: configure
 	cmake --build "$(BUILD_DIR)" --parallel "$(JOBS)"
 
+test: BUILD_TESTS=ON
 test: build
 	ctest --test-dir "$(BUILD_DIR)" --output-on-failure
 

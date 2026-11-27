@@ -99,7 +99,7 @@ void commit_maintainers(const std::vector<OutOfDatePkg>& packages);
 /// caller may safely start a transaction afterwards), while the AUR network
 /// query and version comparison run on the returned future. This lets an
 /// upgrade overlap the AUR check with the repository transaction.
-std::future<std::vector<OutOfDatePkg>> detect_out_of_date_async();
+std::future<std::vector<OutOfDatePkg>> detect_out_of_date_async(bool refresh = false);
 
 /// Extract the package name from a dependency spec (strips version constraints).
 std::string parse_dep_spec(const std::string& spec);

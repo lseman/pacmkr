@@ -176,6 +176,16 @@ complete Git diff since the last approved commit and requires approval before
 any PKGBUILD is executed. Unlike general transaction prompts,
 .B \-\-noconfirm
 does not bypass this trust decision.
+On a terminal the diff is colored and shown through
+.BR $PACMKR_PAGER ,
+else
+.BR $PAGER ,
+else
+.BR "less \-R" .
+An empty value prints it directly. Control characters, invalid UTF\-8 and
+invisible or text\-reordering characters are spelled out, and
+.B NO_COLOR
+disables the colors.
 .TP
 .BI \-\-search " QUERY"
 Search the AUR and print ranked results.
@@ -187,8 +197,10 @@ Cap the number of search results shown.
 Directory for AUR git clones and build trees. Overrides
 .B aur_dir
 from the user configuration. Without either,
-.I aur
-in the current directory is used.
+.I $XDG_CACHE_HOME/pacmkr/aur
+(normally
+.IR ~/.cache/pacmkr/aur )
+is used.
 .TP
 .BR \-u ", " \-\-refresh
 When combined with a sync upgrade, also rebuild installed foreign packages
@@ -200,7 +212,10 @@ Include or exclude
 and similar development packages from upgrade consideration.
 .TP
 .BR \-G ", " \-\-getpkgbuild
-Download a package's PKGBUILD and supporting files without building.
+Clone a package's PKGBUILD and supporting files without building, into the
+configured AUR directory or else
+.I aur
+in the current directory.
 .TP
 .B \-\-orphans
 List packages installed as dependencies that nothing now requires.
@@ -317,9 +332,13 @@ Build logs for every attempt are written under
 .PP
 With
 .BR \-Syu ,
-an unprivileged run first refreshes a private copy of the repository databases
-and plans AUR updates and their dependencies against it. The system databases
-change only after all AUR files have been reviewed.
+the repository databases are refreshed once before planning AUR updates and
+their dependencies. The repository upgrade uses those same databases without
+a second refresh. Packages change only after the AUR plan has been resolved and
+its files reviewed. If that fails, for example because a dependency cannot be
+resolved or a review is declined, AUR updates are skipped, the repository
+upgrade still runs after its own confirmation, and the exit status is nonzero.
+Interrupting the command stops both.
 .TP
 .BR \-q ", " \-\-quiet
 Print names only for queries, searches and repository listings, or file paths

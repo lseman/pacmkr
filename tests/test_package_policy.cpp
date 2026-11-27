@@ -405,6 +405,9 @@ int main() {
     const auto cancelled = fixture.interact({"compiler"}, {{choose, "9\n"}, {choose, "\n"}});
     assert(cancelled.first == 0 && cancelled.second.find("Enter numbers from 1 to 2.") != std::string::npos);
     assert(!fixture.installed("compiler"));
+    // Ctrl-D at the transaction prompt declines it despite the "yes" default.
+    const auto closed = fixture.interact({"compiler"}, {{choose, "1-2\n"}, {proceed, "\x04"}});
+    assert(closed.first != 0 && !fixture.installed("compiler"));
     const auto chosen = fixture.interact({"compiler"}, {{choose, "1-2\n"}, {proceed, "\n"}});
     if (chosen.first != 0) std::cerr << chosen.second;
     assert(chosen.first == 0);
@@ -446,6 +449,10 @@ int main() {
     const auto refreshed = fixture.run({"-Syu", "--noconfirm"});
     if (refreshed.first != 0) std::cerr << refreshed.second;
     assert(refreshed.first == 0);
+    const auto sync = refreshed.second.find("Refreshing repository databases");
+    assert(sync != std::string::npos);
+    assert(refreshed.second.find("Refreshing repository databases", sync + 1) == std::string::npos);
+    assert(refreshed.second.find("Refreshing a private copy") == std::string::npos);
     assert(refreshed.second.find("AUR packages are already current") != std::string::npos);
     assert(fixture.lines({"-Q", "migrated"}).contains("migrated 1.0-1"));
 
@@ -454,7 +461,7 @@ int main() {
     assert(previewed.first == 0 && previewed.second.find("No changes were made") != std::string::npos);
     const auto bare = fixture.run({"--noconfirm"});
     if (bare.first != 0) std::cerr << bare.second;
-    assert(bare.first == 0 && bare.second.find("Refreshing a private copy") != std::string::npos);
+    assert(bare.first == 0 && bare.second.find("Refreshing repository databases") != std::string::npos);
     assert(bare.second.find("System upgrade complete") != std::string::npos);
     const auto mistyped = fixture.run({"--noconfrim"});
     assert(mistyped.second.find("Usage:") != std::string::npos);

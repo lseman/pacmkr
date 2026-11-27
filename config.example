@@ -7,7 +7,7 @@
 # ─── AUR Settings ──────────────────────────────────────────────
 
 # Default directory to clone AUR repositories into
-aur_dir = ~/.cache/aur
+aur_dir = ~/.cache/pacmkr/aur
 
 # ─── Build Defaults ────────────────────────────────────────────
 

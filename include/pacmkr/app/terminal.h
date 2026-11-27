@@ -75,8 +75,8 @@ void progress(const std::string& label, int percent, std::size_t current = 0,
 
 /// Byte-based transfer bar with speed, size and ETA. `total` may be 0 when
 /// unknown. Call with finished=true exactly once per label; `status` replaces
-/// the summary text (e.g. "up to date"). Concurrent transfers are safe: one
-/// label owns the live line while the others only print a completion line.
+/// the summary text (e.g. "up to date"). Concurrent transfers are safe: each
+/// active label has its own live progress row.
 void transfer(const std::string& label, std::uint64_t downloaded, std::uint64_t total,
               bool finished = false, const std::string& status = {});
 

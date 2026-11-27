@@ -56,7 +56,8 @@ std::filesystem::path Fetcher::checkout_impl(const std::string& base,
     const auto pkgbuild = directory / "PKGBUILD";
     if (fetched_.contains(directory)) return fetched_.at(directory);
     fs::create_directories(directory.parent_path());
-    if (fs::exists(directory)) {
+    // An empty directory holds nothing to preserve and can be cloned into.
+    if (fs::exists(directory) && !(fs::is_directory(directory) && fs::is_empty(directory))) {
         if (!fs::is_directory(directory / ".git"))
             throw source_error("Existing path is not an AUR Git repository: " + directory.string());
         terminal::info("Updating " + base);

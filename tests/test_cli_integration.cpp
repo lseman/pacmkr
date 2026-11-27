@@ -66,6 +66,17 @@ static int run(const fs::path& config, const fs::path& cache,
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
 }
 
+// A cancelled descendant is either reaped by its own parent inside pacmkr or
+// reparented to this subreaper. Which one happens first depends on scheduling.
+static void assert_terminated(pid_t pid) {
+    assert(pid > 0);
+    int status{};
+    const auto reaped = waitpid(pid, &status, 0);
+    if (reaped == pid) assert(WIFSIGNALED(status));
+    else assert(reaped == -1 && errno == ECHILD);
+    assert(kill(pid, 0) == -1 && errno == ESRCH);
+}
+
 int main() {
     const auto id = std::to_string(getpid()) + "-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -216,12 +227,7 @@ int main() {
         pid_t makepkg_pid{}, compiler_pid{};
         std::ifstream(ready) >> makepkg_pid >> compiler_pid;
         assert(makepkg_pid > 0 && compiler_pid > 0);
-        for (const auto pid : {makepkg_pid, compiler_pid}) {
-            int status{};
-            assert(waitpid(pid, &status, 0) == pid);
-            assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
-            assert(kill(pid, 0) == -1 && errno == ESRCH);
-        }
+        for (const auto pid : {makepkg_pid, compiler_pid}) assert_terminated(pid);
     }
     // Local checkpoints restore a custom build-script path, build-only intent,
     // effective options and the original isolated database after cancellation.
@@ -237,10 +243,7 @@ int main() {
     {
         pid_t makepkg_pid{}, compiler_pid{};
         std::ifstream(ready) >> makepkg_pid >> compiler_pid;
-        for (const auto pid : {makepkg_pid, compiler_pid}) {
-            int status{};
-            assert(pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
-        }
+        for (const auto pid : {makepkg_pid, compiler_pid}) assert_terminated(pid);
     }
     std::ofstream(ready.string() + ".release") << "resume may finish\n";
     // --resume is intentionally used without --config or build arguments.

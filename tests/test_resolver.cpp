@@ -407,6 +407,15 @@ int main() {
     assert(updates.size() == 151); // 150 fresh + one cached fallback.
     assert(aur_cache::checked_recently("pkg0") && !aur_cache::checked_recently("pkg150"));
     assert(aur_cache::get("pkg150")->at("Version") == "9-1");
+
+    // Recently checked answers are trusted unless a refresh was requested.
+    fail_last = false;
+    (void)deps::detect_out_of_date(); // Mark every package as checked.
+    const auto checked = info_requests.load();
+    (void)deps::detect_out_of_date_async().get();
+    assert(info_requests == checked);
+    (void)deps::detect_out_of_date_async(true).get();
+    assert(info_requests > checked);
     aur_cache::shutdown();
     server.stop();
     serving.join();

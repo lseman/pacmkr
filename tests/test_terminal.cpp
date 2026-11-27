@@ -29,12 +29,21 @@ static std::string tty_output(int columns) {
         setenv("TERM", "xterm", 1);
         setenv("NO_COLOR", "1", 1);
         using namespace pacmkr::terminal;
+        title("System upgrade");
+        section("Repository databases");
+        transfer("core", 0, 0);
+        transfer("extra", 0, 0);
+        transfer("extra", 0, 0, true, "up to date");
+        transfer("core", 100, 100, true);
         transfer("first", 10, 100);
         transfer("second", 10, 100);
         transfer("second", 100, 100, true);
         transfer("first", 100, 100, true);
         progress("Installing a-very-long-package-name", 50, 1, 2);
         progress("Installing a-very-long-package-name", 100, 1, 2, true);
+        transfer("cachyos-extra-v3", 0, 0, true, "up to date");
+        transfer("unsigned-repository", 0, 0, true, "no signature");
+        transfer("unreachable-repository", 0, 0, true, "failed");
         std::cout.flush();
         _exit(0);
     }
@@ -100,9 +109,34 @@ int main() {
     // A completed background download must clear the foreground live line.
     const auto tty = tty_output(80);
     assert(tty.find("\r\033[2K   ✓ second") != std::string::npos);
+    assert(tty.find("pacmkr / System upgrade") != std::string::npos);
+    assert(tty.find("· cachyos-extra-v3") != std::string::npos);
+    assert(tty.find("! unsigned-repository") != std::string::npos);
+    assert(tty.find("✗ unreachable-repository") != std::string::npos);
+    // Both active downloads are drawn together before either completes.
+    const auto extra_row = tty.find("extra");
+    const auto extra_done = tty.find("· extra");
+    assert(extra_row != std::string::npos && extra_row < extra_done);
+    assert(tty.find("░", extra_row) < extra_done);
+    const auto second_bar = tty.find("second");
+    const auto second_done = tty.find("✓ second");
+    assert(second_bar != std::string::npos && second_bar < second_done);
+    assert(tty.find("░", second_bar) < second_done);
+    assert(tty.find("\033[1A") != std::string::npos);
     const auto narrow = tty_output(32);
     assert(narrow.find("░") == std::string::npos);
     assert(narrow.find("Installing") != std::string::npos);
+    // Completed rows and headings must fit without wrapping on narrow terminals.
+    for (std::istringstream lines(narrow); lines;) {
+        std::string line;
+        std::getline(lines, line);
+        if (line.starts_with("   · ") || line.starts_with("   ! ") ||
+            line.starts_with("   ✗ ") || line.starts_with("  ")) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.find('\033') == std::string::npos)
+                assert(display_width(line) < 32);
+        }
+    }
 
     // Redirected output reports starts and results without animation codes.
     setenv("TERM", "dumb", 1);

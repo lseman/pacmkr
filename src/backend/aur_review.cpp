@@ -4,14 +4,23 @@
 #include "pacmkr/core/error.h"
 
 #include <cerrno>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string_view>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 namespace pacmkr::aur_review {
 namespace {
+
+// Approvals recorded as "pacmkr.reviewedCommit" are ignored: first reviews
+// made under that key showed only the latest commit, not the complete files.
+constexpr const char* kApprovedKey = "pacmkr.approvedCommit";
 
 struct CommandResult {
     int status{};
@@ -117,7 +126,140 @@ std::vector<std::string> risk_warnings(const std::vector<std::string>& files,
     return warnings;
 }
 
+/// Code points that are invisible or change the order text is displayed in.
+bool deceptive(std::uint32_t point) {
+    return (point >= 0x80 && point <= 0x9f) || point == 0x061c || point == 0xfeff ||
+           (point >= 0x200b && point <= 0x200f) || (point >= 0x2028 && point <= 0x202e) ||
+           (point >= 0x2060 && point <= 0x2064) || (point >= 0x2066 && point <= 0x2069);
+}
+
+/// Spell out everything a terminal would interpret instead of showing.
+std::string visible(std::string_view text) {
+    std::string result;
+    result.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        if (lead < 0x80) {
+            if (lead == '\n' || lead == '\t' || (lead >= 0x20 && lead != 0x7f))
+                result += static_cast<char>(lead);
+            else
+                result.append({'^', static_cast<char>(lead ^ 0x40)});
+            ++i;
+            continue;
+        }
+        const std::size_t length = lead >= 0xc2 && lead <= 0xdf ? 2
+            : lead >= 0xe0 && lead <= 0xef ? 3 : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
+        bool valid = length != 0 && i + length <= text.size();
+        std::uint32_t point = valid ? lead & (0x7fu >> length) : 0;
+        for (std::size_t j = 1; valid && j < length; ++j) {
+            const auto next = static_cast<unsigned char>(text[i + j]);
+            valid = (next & 0xc0) == 0x80;
+            point = (point << 6) | (next & 0x3f);
+        }
+        // Reject overlong forms, surrogates and values beyond Unicode.
+        if (valid) valid = !(length == 3 && (point < 0x800 || (point >= 0xd800 && point <= 0xdfff))) &&
+                           !(length == 4 && (point < 0x10000 || point > 0x10ffff));
+        char escaped[16];
+        if (!valid) {
+            std::snprintf(escaped, sizeof(escaped), "<0x%02X>", lead);
+            result += escaped;
+            ++i;
+            continue;
+        }
+        if (deceptive(point)) {
+            std::snprintf(escaped, sizeof(escaped), "<U+%04X>", point);
+            result += escaped;
+        } else result.append(text.substr(i, length));
+        i += length;
+    }
+    return result;
+}
+
+std::string colored_patch(const std::string& patch) {
+    std::string result;
+    bool in_hunk = false;
+    std::istringstream lines(patch);
+    for (std::string line; std::getline(lines, line);) {
+        const char* code = nullptr;
+        if (line.starts_with("diff --git ")) { in_hunk = false; code = "\033[1m"; }
+        else if (line.starts_with("@@")) { in_hunk = true; code = "\033[36m"; }
+        else if (!in_hunk) code = "\033[1m";  // File headers.
+        else if (line.starts_with('+')) code = "\033[32m";
+        else if (line.starts_with('-')) code = "\033[31m";
+        if (code && !line.empty()) result += code + line + "\033[0m\n";
+        else result += line + '\n';
+    }
+    return result;
+}
+
+/// Feed `text` to a pager command. False means it could not show the text.
+bool page(const std::string& text, const char* command) {
+    int input[2];
+    if (pipe2(input, O_CLOEXEC) != 0) return false;
+    // As in system(3), terminal signals are the pager's to handle; a pager
+    // closed early must not kill pacmkr through SIGPIPE.
+    struct IgnoredSignals {
+        struct sigaction interrupt{}, quit{}, broken_pipe{};
+        IgnoredSignals() {
+            struct sigaction ignore{};
+            ignore.sa_handler = SIG_IGN;
+            sigaction(SIGINT, &ignore, &interrupt);
+            sigaction(SIGQUIT, &ignore, &quit);
+            sigaction(SIGPIPE, &ignore, &broken_pipe);
+        }
+        void restore() const {
+            sigaction(SIGINT, &interrupt, nullptr);
+            sigaction(SIGQUIT, &quit, nullptr);
+            sigaction(SIGPIPE, &broken_pipe, nullptr);
+        }
+        ~IgnoredSignals() { restore(); }
+    } signals;
+    std::cout.flush();
+    const pid_t child = fork();
+    if (child == 0) {
+        signals.restore();
+        if (dup2(input[0], STDIN_FILENO) < 0) _exit(127);
+        // Quit when one screen is enough, keep colors, leave the text visible.
+        setenv("LESS", "FRX", 0);
+        execl("/bin/sh", "sh", "-c", command, static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    close(input[0]);
+    if (child < 0) { close(input[1]); return false; }
+    for (std::size_t written = 0; written < text.size();) {
+        const auto count = write(input[1], text.data() + written, text.size() - written);
+        if (count > 0) written += static_cast<std::size_t>(count);
+        else if (errno != EINTR) break;
+    }
+    close(input[1]);
+    int status = 0;
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    if (waited != child) return false;
+    if ((WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) ||
+        (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGINT))
+        throw cancelled_error(128 + SIGINT);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 } // namespace
+
+std::string render(const Review& review, bool color) {
+    std::string text = "Commit: " + visible(review.commit) + "\n";
+    text += review.previous_commit
+        ? "Previously reviewed: " + visible(*review.previous_commit) + "\n"
+        : std::string{"Previously reviewed: never (showing complete initial contents)\n"};
+    if (!review.changed_files.empty()) {
+        text += "Changed files:\n";
+        for (const auto& file : review.changed_files) text += "  " + visible(file) + "\n";
+    }
+    for (const auto& warning : review.warnings)
+        text += (color ? "\033[1;33mwarning:\033[0m " : "warning: ") + visible(warning) + "\n";
+    const auto patch = visible(review.patch);
+    text += '\n' + (color ? colored_patch(patch) : patch);
+    if (text.back() != '\n') text += '\n';
+    return text;
+}
 
 Review inspect(const std::filesystem::path& repository) {
     if (!std::filesystem::is_directory(repository / ".git"))
@@ -128,7 +270,7 @@ Review inspect(const std::filesystem::path& repository) {
     review.package = repository.filename().string();
     review.commit = require_git(repository, {"rev-parse", "HEAD"}, "cannot identify AUR commit");
 
-    auto previous = git(repository, {"config", "--local", "--get", "pacmkr.reviewedCommit"});
+    auto previous = git(repository, {"config", "--local", "--get", kApprovedKey});
     if (previous.status == 0) {
         while (!previous.output.empty() &&
                (previous.output.back() == '\n' || previous.output.back() == '\r')) {
@@ -140,19 +282,15 @@ Review inspect(const std::filesystem::path& repository) {
 
     if (review.already_reviewed()) return review;
 
-    std::vector<std::string> diff_args;
-    std::vector<std::string> names_args;
-    if (review.previous_commit) {
-        diff_args = {"diff", "--no-ext-diff", "--find-renames",
-                     *review.previous_commit, review.commit, "--"};
-        names_args = {"diff", "--name-status", "--find-renames",
-                      *review.previous_commit, review.commit, "--"};
-    } else {
-        diff_args = {"show", "--root", "--format=", "--no-ext-diff",
-                     "--find-renames", review.commit, "--"};
-        names_args = {"show", "--root", "--format=", "--name-status",
-                      "--find-renames", review.commit, "--"};
-    }
+    // A first review compares with the empty tree: every file in full, not just
+    // what the latest commit happened to change.
+    const auto base = review.previous_commit ? *review.previous_commit
+        : require_git(repository, {"hash-object", "-t", "tree", "/dev/null"},
+                      "cannot identify the empty Git tree");
+    const std::vector<std::string> diff_args{"diff", "--no-ext-diff", "--no-textconv",
+        "--no-color", "--text", "--find-renames", base, review.commit, "--"};
+    const std::vector<std::string> names_args{"diff", "--name-status", "--find-renames",
+        base, review.commit, "--"};
 
     review.patch = require_git(repository, diff_args, "cannot create AUR review diff");
     review.changed_files = changed_files(
@@ -164,24 +302,25 @@ Review inspect(const std::filesystem::path& repository) {
 bool confirm(const Review& review, bool skip_review) {
     if (skip_review || review.already_reviewed()) return true;
 
-    terminal::section("Review AUR files: " + review.package);
-    std::cout << "Commit: " << review.commit << "\n";
-    if (review.previous_commit) std::cout << "Previously reviewed: " << *review.previous_commit << "\n";
-    else std::cout << "Previously reviewed: never (showing complete initial contents)\n";
+    const auto package = visible(review.package);
+    terminal::section("Review AUR files: " + package);
 
-    if (!review.changed_files.empty()) {
-        std::cout << "Changed files:\n";
-        for (const auto& file : review.changed_files) std::cout << "  " << file << "\n";
-    }
-    for (const auto& warning : review.warnings) terminal::warning(warning);
-
-    std::cout << "\n" << review.patch;
-    if (!review.patch.empty() && review.patch.back() != '\n') std::cout << '\n';
+    const bool on_terminal = isatty(STDIN_FILENO) && terminal::interactive();
+    const char* no_color = std::getenv("NO_COLOR");
+    const auto report = render(review, on_terminal && !(no_color && *no_color));
+    const char* pager = std::getenv("PACMKR_PAGER");
+    if (!pager) pager = std::getenv("PAGER");
+    if (!pager) pager = "less -R";
+    // An empty pager setting prints the review directly.
+    if (on_terminal && *pager && page(report, pager)) {
+        // The warnings may have scrolled away inside the pager.
+        for (const auto& warning : review.warnings) terminal::warning(warning);
+    } else std::cout << report;
 
     if (!isatty(STDIN_FILENO)) {
         throw source_error("AUR review requires a terminal; inspect interactively or pass --noreview explicitly");
     }
-    std::cout << "\nApprove this exact AUR commit? [y/N] " << std::flush;
+    std::cout << "\nApprove this exact AUR commit of " << package << "? [y/N] " << std::flush;
     std::string answer;
     std::getline(std::cin, answer);
     return !answer.empty() && (answer.front() == 'y' || answer.front() == 'Y');
@@ -189,7 +328,7 @@ bool confirm(const Review& review, bool skip_review) {
 
 void mark_reviewed(const Review& review) {
     require_git(review.repository,
-                {"config", "--local", "pacmkr.reviewedCommit", review.commit},
+                {"config", "--local", kApprovedKey, review.commit},
                 "cannot record reviewed AUR commit");
 }
 
