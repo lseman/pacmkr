@@ -100,6 +100,8 @@ std::vector<Package> search_sync(const std::string& query);
 /// Search corpus without package-info expansion or reverse-dependency scans.
 struct SearchPackage {
     std::string name, version, desc, origin_db;
+    /// Provided names without version constraints; sonames are omitted.
+    std::vector<std::string> provides{};
 };
 std::vector<SearchPackage> get_sync_search_packages();
 

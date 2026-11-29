@@ -565,6 +565,23 @@ std::optional<nlohmann::json> get(const std::string& name) {
     return std::nullopt;
 }
 
+// Provided names from AUR metadata without version constraints or sonames.
+static std::vector<std::string> provided_names(const json& pkg) {
+    std::vector<std::string> names;
+    const auto provides = pkg.find("Provides");
+    if (provides == pkg.end() || !provides->is_array()) return names;
+    for (const auto& entry : *provides) {
+        if (!entry.is_string()) continue;
+        auto name = entry.get<std::string>();
+        name = name.substr(0, name.find_first_of("=<>"));
+        if (name.empty() || name.find(".so") != std::string::npos ||
+            std::any_of(name.begin(), name.end(), [](unsigned char c) { return std::isspace(c) || std::iscntrl(c); }))
+            continue;
+        names.push_back(std::move(name));
+    }
+    return names;
+}
+
 // Metadata documents and the signature binding a persisted index to them,
 // the name catalog generation and negative info answers.
 static std::pair<std::vector<bm25::Index::Item>, std::uint64_t> rank_inputs() {
@@ -572,8 +589,11 @@ static std::pair<std::vector<bm25::Index::Item>, std::uint64_t> rank_inputs() {
     name_items.reserve(g_aur_data.size());
     for (const auto& [name, pkg] : g_aur_data) {
         const auto description = pkg.find("Description");
-        name_items.emplace_back(name, description != pkg.end() && description->is_string()
-            ? description->get<std::string>() : "");
+        // Provided names are indexed with the description so that searching
+        // for a capability ("java-runtime") finds its implementations.
+        auto text = description != pkg.end() && description->is_string() ? description->get<std::string>() : "";
+        for (const auto& provided : provided_names(pkg)) (text += ' ') += provided;
+        name_items.emplace_back(name, std::move(text));
     }
     std::string excluded;
     for (const auto& [name, timestamp] : g_checked) {
@@ -692,6 +712,7 @@ std::vector<SearchResult> search(const std::string& query, unsigned int limit, S
         sr.outofdate_ts = pkg.contains("OutOfDate") && pkg["OutOfDate"].is_number_unsigned()
             ? pkg["OutOfDate"].get<unsigned long long>() : 0ULL;
         sr.relevance_score = br.score;
+        sr.provides = provided_names(pkg);
         results.push_back(sr);
     }
 

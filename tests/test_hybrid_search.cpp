@@ -94,6 +94,37 @@ int main() {
     repositories.push_back(added);
     const auto builds = hybrid_search::search("compiler", 2);
     assert(builds.size() == 2 && builds[0].origin_db == "zeta" && builds[1].origin_db == "alpha");
+    // Community popularity outweighs a marginally better textual match.
+    aur.clear();
+    aur_cache::SearchResult obscure{};
+    obscure.name = "editor-colors-theme";
+    obscure.desc = "editor editor theme";
+    aur.push_back(obscure);
+    aur_cache::SearchResult popular{};
+    popular.name = "editor-bin";
+    popular.desc = "Popular code editor";
+    popular.numvotes = 1500;
+    popular.popularity = 9.0;
+    aur.push_back(popular);
+    const auto editors = hybrid_search::search("editor", 2);
+    assert(editors.size() == 2 && editors[0].name == "editor-bin");
+
+    // An exact provides match finds implementations; a package named so wins.
+    aur.clear();
+    added.name = "openjdk";
+    added.desc = "Java development kit";
+    added.origin_db = "extra";
+    added.provides = {"java-runtime", "java-environment"};
+    repositories.push_back(added);
+    const auto runtimes = hybrid_search::search("java-runtime", 5);
+    assert(!runtimes.empty() && runtimes[0].name == "openjdk");
+    added.name = "java-runtime";
+    added.desc = "Virtual runtime package";
+    added.provides.clear();
+    repositories.push_back(added);
+    const auto named = hybrid_search::search("java-runtime", 5);
+    assert(named.size() >= 2 && named[0].name == "java-runtime" && named[1].name == "openjdk");
+
     if (previous_cache) setenv("XDG_CACHE_HOME", previous_cache->c_str(), 1);
     else unsetenv("XDG_CACHE_HOME");
     std::filesystem::remove_all(temporary);

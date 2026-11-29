@@ -1150,7 +1150,7 @@ namespace {
 // database, which dominates search latency. Search needs only four strings per
 // package, so persist them keyed by the identity of each database file.
 // Refreshes replace the files, changing their inode, size or mtime.
-constexpr std::string_view kSearchCorpusMagic = "PACMKR-REPO-CORPUS-1\n";
+constexpr std::string_view kSearchCorpusMagic = "PACMKR-REPO-CORPUS-2\n";
 
 std::uint64_t fnv(std::uint64_t hash, std::string_view bytes) {
     for (unsigned char byte : bytes) { hash ^= byte; hash *= 1099511628211ULL; }
@@ -1212,12 +1212,19 @@ std::optional<std::vector<SearchPackage>> load_search_corpus(const std::filesyst
     rest.remove_prefix(16);
     if (count > rest.size() / 4) return std::nullopt;
     std::vector<SearchPackage> packages(static_cast<std::size_t>(count));
+    std::string provides;
     for (auto& package : packages) {
-        for (auto* field : {&package.name, &package.version, &package.desc, &package.origin_db}) {
+        for (auto* field : {&package.name, &package.version, &package.desc, &package.origin_db, &provides}) {
             const auto end = rest.find('\0');
             if (end == std::string_view::npos) return std::nullopt;
             field->assign(rest.substr(0, end));
             rest.remove_prefix(end + 1);
+        }
+        for (std::size_t start = 0; start < provides.size();) {
+            auto end = provides.find(' ', start);
+            if (end == std::string::npos) end = provides.size();
+            if (end > start) package.provides.emplace_back(provides, start, end - start);
+            start = end + 1;
         }
     }
     if (!rest.empty()) return std::nullopt;
@@ -1233,7 +1240,14 @@ void save_search_corpus(const std::filesystem::path& path, std::uint64_t signatu
     append(signature);
     append(packages.size());
     for (const auto& package : packages) {
-        for (const auto* field : {&package.name, &package.version, &package.desc, &package.origin_db}) {
+        std::string provides;
+        for (const auto& name : package.provides) {
+            if (name.empty() || name.find(' ') != std::string::npos) return;
+            if (!provides.empty()) provides += ' ';
+            provides += name;
+        }
+        for (const std::string* field : {&package.name, &package.version, &package.desc, &package.origin_db,
+                                         static_cast<const std::string*>(&provides)}) {
             if (field->find('\0') != std::string::npos) return; // not representable; skip caching
             bytes += *field;
             bytes.push_back('\0');
@@ -1272,8 +1286,18 @@ std::vector<SearchPackage> get_sync_search_packages() {
             const auto* name = alpm_pkg_get_name(pkg);
             const auto* version = alpm_pkg_get_version(pkg);
             const auto* description = alpm_pkg_get_desc(pkg);
-            result.push_back({name ? name : "", version ? version : "",
-                              description ? description : "", repository ? repository : ""});
+            SearchPackage search_entry{name ? name : "", version ? version : "",
+                                description ? description : "", repository ? repository : ""};
+            for (auto* provided = alpm_pkg_get_provides(pkg); provided; provided = provided->next) {
+                const auto* dependency = static_cast<alpm_depend_t*>(provided->data);
+                if (!dependency || !dependency->name || !*dependency->name) continue;
+                std::string provided_name = dependency->name;
+                // Sonames ("libfoo.so") describe ABI, not something people search for.
+                if (provided_name.find(".so") != std::string::npos) continue;
+                if (provided_name.find(' ') != std::string::npos || provided_name == search_entry.name) continue;
+                search_entry.provides.push_back(std::move(provided_name));
+            }
+            result.push_back(std::move(search_entry));
         }
     }
     save_search_corpus(cache, signature, result);

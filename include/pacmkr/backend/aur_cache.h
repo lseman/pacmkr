@@ -42,6 +42,7 @@ struct SearchResult {
     double popularity{0.0};             // AUR v5 Popularity score
     unsigned long long outofdate_ts{};  // For --sortby=updated
     double relevance_score{0.0};        // BM25 search relevance score
+    std::vector<std::string> provides{}; // provided names, version constraints removed
 };
 std::vector<SearchResult> search(const std::string& query, unsigned int limit = 10, SortOrder order = SortOrder::Votes);
 
