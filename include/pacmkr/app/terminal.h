@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -13,6 +14,12 @@ namespace pacmkr::terminal {
 bool interactive();
 /// Terminal width in columns (80 when unknown).
 int width();
+
+/// Color policy: Auto follows NO_COLOR and whether stdout is a terminal.
+enum class ColorMode { Auto, Always, Never };
+void set_color_mode(ColorMode mode);
+/// Whether styled output is currently enabled.
+bool colors();
 
 // ─── Pure formatting helpers (no I/O) ───────────────────────────────
 
@@ -48,6 +55,28 @@ private:
     std::uint64_t last_bytes_{0};
     bool primed_{false};
 };
+
+// ─── Package search results ────────────────────────────────────────
+
+struct SearchEntry {
+    std::string repository;                  // "core", "extra", "aur", ...
+    std::string name;
+    std::string version;
+    std::string description;
+    std::optional<unsigned int> votes;       // AUR only
+    std::optional<double> popularity;        // AUR only
+    bool out_of_date{false};
+    std::optional<std::string> installed;    // installed version, when installed
+    std::optional<std::size_t> number;       // selection number in menus
+    std::size_t number_width{0};             // cells reserved for numbers
+};
+
+/// pacman-style two-line entry: "repo/name version (+votes pop) [installed]"
+/// and an indented description wrapped to `width` cells (0 disables
+/// wrapping). With `color`, query words are highlighted in the name and
+/// description. Always ends with a newline. Pure; performs no I/O.
+std::string format_search_entry(const SearchEntry& entry, std::string_view query,
+                                bool color, int width);
 
 // ─── Messages ───────────────────────────────────────────────────────
 

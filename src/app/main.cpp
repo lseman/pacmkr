@@ -29,6 +29,7 @@
 #include <map>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <set>
@@ -457,6 +458,36 @@ std::string extract_search_query(const std::vector<std::string>& args) {
     return {};
 }
 
+/// Print search results pacman-style, colorized on a terminal. Numbered
+/// entries (menus) list the best match last, nearest the prompt.
+void print_search_results(const std::vector<hybrid_search::Result>& results, const std::string& query,
+                          bool numbered) {
+    std::map<std::string, std::string> installed;
+    try {
+        for (auto& [name, version] : alpm::list_local_versions_fast()) installed.emplace(name, version);
+    } catch (const std::exception&) {}
+    const bool color = terminal::colors();
+    const int width = terminal::interactive() ? terminal::width() : 0;
+    const auto number_width = std::max<std::size_t>(3, std::to_string(results.size()).size());
+    std::string out;
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        const auto position = numbered ? results.size() - 1 - i : i;
+        const auto& r = results[position];
+        terminal::SearchEntry entry;
+        const bool aur = r.source == hybrid_search::Source::AUR;
+        entry.repository = aur ? "aur" : r.origin_db;
+        entry.name = r.name;
+        entry.version = r.version;
+        entry.description = r.desc.value_or("");
+        if (aur) { entry.votes = r.numvotes; entry.popularity = r.popularity; }
+        entry.out_of_date = r.out_of_date;
+        if (const auto found = installed.find(r.name); found != installed.end()) entry.installed = found->second;
+        if (numbered) { entry.number = position + 1; entry.number_width = number_width; }
+        out += terminal::format_search_entry(entry, query, color, width);
+    }
+    std::cout << out << std::flush;
+}
+
 /// Run a read-only sync operation via alpm.
 int run_sync_read(const std::vector<std::string>& args) {
     // Check for --json flag
@@ -497,6 +528,8 @@ int run_sync_read(const std::vector<std::string>& args) {
             for (auto& argument : storage) arguments.push_back(argument.data());
             arguments.push_back(nullptr);
             const auto parsed = cli::parse(static_cast<int>(storage.size()), arguments.data());
+            if (parsed.nocolor_flag) terminal::set_color_mode(terminal::ColorMode::Never);
+            else if (parsed.color_flag) terminal::set_color_mode(terminal::ColorMode::Always);
             std::string query = parsed.search.value_or("");
             for (const auto& term : parsed.packages) {
                 if (!query.empty()) query += ' ';
@@ -532,19 +565,7 @@ int run_sync_read(const std::vector<std::string>& args) {
                 } else if (quiet) {
                     for (const auto& r : results) std::cout << r.name << "\n";
                 } else {
-                    // Print unified results
-                    for (size_t i = 0; i < results.size(); ++i) {
-                        auto& r = results[i];
-                        if (r.source == hybrid_search::Source::Repository) {
-                            std::cout << r.origin_db << "/" << r.name << "  " << r.version;
-                        } else {
-                            std::cout << "aur/" << r.name << "  " << r.version;
-                        }
-                        if (r.desc.has_value() && !r.desc->empty()) {
-                            std::cout << "    " << *r.desc;
-                        }
-                        std::cout << "\n";
-                    }
+                    print_search_results(results, query, /*numbered=*/false);
                 }
             } else {
                 // -Ss with no query: print usage hint
@@ -1313,32 +1334,21 @@ int run_search_menu(cli::Cli cli) {
         std::cerr << "error: no packages match '" << query << "'\n";
         return 1;
     }
-    std::map<std::string, std::string> installed;
-    for (auto& [name, version] : alpm::list_local_versions()) installed.emplace(name, version);
+    if (cli.nocolor_flag) terminal::set_color_mode(terminal::ColorMode::Never);
+    else if (cli.color_flag) terminal::set_color_mode(terminal::ColorMode::Always);
     const auto source = [](const hybrid_search::Result& result) {
         return result.source == hybrid_search::Source::AUR ? std::string{"aur"} : result.origin_db;
     };
-    for (auto number = results.size(); number > 0; --number) {
-        const auto& result = results[number - 1];
-        std::cout << std::setw(3) << number << ' ' << source(result) << '/' << result.name
-                  << ' ' << result.version;
-        if (result.source == hybrid_search::Source::AUR) {
-            std::ostringstream popularity;
-            popularity << std::fixed << std::setprecision(2) << result.popularity;
-            std::cout << " (+" << result.numvotes << ' ' << popularity.str() << ')';
-        }
-        if (const auto found = installed.find(result.name); found != installed.end())
-            std::cout << (found->second == result.version ? std::string{" [installed]"}
-                                                          : " [installed: " + found->second + "]");
-        std::cout << '\n';
-        if (result.desc && !result.desc->empty()) std::cout << "      " << *result.desc << '\n';
-    }
+    print_search_results(results, query, /*numbered=*/true);
     // Without a terminal there is nobody to choose, so the list is the result.
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
 
     std::vector<std::size_t> chosen;
     for (;;) {
-        std::cout << "\nPackages to install (e.g. 1 3 5-7), or Enter to cancel: " << std::flush;
+        const bool color = terminal::colors();
+        std::cout << '\n' << (color ? "\033[1;32m==>\033[0m \033[1m" : "==> ")
+                  << "Packages to install (e.g. 1 3 5-7), or Enter to cancel: " << (color ? "\033[0m" : "")
+                  << std::flush;
         std::string answer;
         if (!std::getline(std::cin, answer)) { std::cout << '\n'; return 0; }
         if (auto selection = operations::parse_selection(answer, results.size())) {
@@ -1360,6 +1370,7 @@ int run_search_menu(cli::Cli cli) {
         cli.packages.push_back(source(result) + '/' + result.name);
     }
     cli.operation = cli::Cli::Op::Sync;
+    aur_cache::init(); // normally already done by the search; idempotent
     return run_sync_install(cli);
 }
 
@@ -1524,7 +1535,11 @@ int main(int argc, char* argv[]) {
     // Initialize AUR cache only after any required privilege re-exec, so the
     // authorization prompt is immediate and initialization is not duplicated.
     // Local queries skip it: they need no AUR metadata and no network.
-    if (!is_query_read(raw_args) || has_aur_flags(raw_args)) aur_cache::init();
+    // Searches load it lazily on their AUR worker, overlapping repository work.
+    const bool reaches_sync_read = !has_aur_flags(raw_args) && !is_sync_download(raw_args) &&
+        !operations::is_sync_upgrade(raw_args) && is_sync_read(raw_args); // mirrors dispatch below
+    if ((!is_query_read(raw_args) || has_aur_flags(raw_args)) && !search_menu && !reaches_sync_read)
+        aur_cache::init();
 
     if (raw_args == std::vector<std::string>{"--native-system-upgrade"}) {
         try {
@@ -1624,8 +1639,12 @@ int main(int argc, char* argv[]) {
         // Read-only sync: -Ss, -Si, -Sl, -Sg — use alpm directly
         try {
             int rc = run_sync_read(raw_args);
-            alpm::shutdown();
-            return rc;
+            // Nothing is left to persist: every cache write is synchronous and
+            // a read holds no database lock. Skip freeing the large search
+            // structures one node at a time, which is measurable on exit.
+            std::cout.flush();
+            std::cerr.flush();
+            std::_Exit(rc);
         } catch (const std::exception& e) {
             std::cerr << "error: " << e.what() << "\n";
             alpm::shutdown();

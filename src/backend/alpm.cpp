@@ -23,6 +23,9 @@
 #include <unordered_set>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/stat.h>
+#include <optional>
+#include <string_view>
 #include <sys/utsname.h>
 #include <utility>
 
@@ -1071,6 +1074,27 @@ std::vector<std::pair<std::string, std::string>> list_local_versions() {
     return result;
 }
 
+std::vector<std::pair<std::string, std::string>> list_local_versions_fast() {
+    if (!g_handle) throw alpm_error("libalpm not initialized");
+    // Local entries are directories named "<name>-<pkgver>-<pkgrel>"; reading
+    // the names avoids parsing every desc file as alpm_db_get_pkgcache does.
+    const char* dbpath = alpm_option_get_dbpath(g_handle);
+    std::vector<std::pair<std::string, std::string>> result;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(std::filesystem::path(dbpath ? dbpath : "") / "local", ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (!it->is_directory(ec)) continue;
+        const auto entry = it->path().filename().string();
+        const auto release = entry.rfind('-');
+        if (release == std::string::npos || release == 0) continue;
+        const auto version = entry.rfind('-', release - 1);
+        if (version == std::string::npos || version == 0) continue;
+        result.emplace_back(entry.substr(0, version), entry.substr(version + 1));
+    }
+    if (ec) return list_local_versions();
+    return result;
+}
+
 bool is_unrequired(const std::string& name, bool check_optional) {
     if (!g_handle) throw alpm_error("libalpm not initialized");
     auto* pkg = alpm_db_get_pkg(alpm_get_localdb(g_handle), name.c_str());
@@ -1120,8 +1144,123 @@ std::vector<std::string> get_sync_db_names() {
     return result;
 }
 
+namespace {
+
+// Loading libalpm's package caches decompresses and parses every sync
+// database, which dominates search latency. Search needs only four strings per
+// package, so persist them keyed by the identity of each database file.
+// Refreshes replace the files, changing their inode, size or mtime.
+constexpr std::string_view kSearchCorpusMagic = "PACMKR-REPO-CORPUS-1\n";
+
+std::uint64_t fnv(std::uint64_t hash, std::string_view bytes) {
+    for (unsigned char byte : bytes) { hash ^= byte; hash *= 1099511628211ULL; }
+    return hash;
+}
+
+std::filesystem::path search_corpus_path() {
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg)
+        return std::filesystem::path(xdg) / "pacmkr/repo-search.corpus";
+    if (const char* home = std::getenv("HOME"); home && *home)
+        return std::filesystem::path(home) / ".cache/pacmkr/repo-search.corpus";
+    return std::filesystem::temp_directory_path() / ("pacmkr-" + std::to_string(getuid())) / "repo-search.corpus";
+}
+
+std::uint64_t search_corpus_signature() {
+    std::uint64_t hash = fnv(14695981039346656037ULL, kSearchCorpusMagic);
+    const char* dbpath = alpm_option_get_dbpath(g_handle);
+    const char* dbext = alpm_option_get_dbext(g_handle);
+    hash = fnv(hash, dbpath ? dbpath : "");
+    for (auto* it = alpm_get_syncdbs(g_handle); it; it = it->next) {
+        auto* db = static_cast<alpm_db_t*>(it->data);
+        if (!db) continue;
+        const std::string name = alpm_db_get_name(db) ? alpm_db_get_name(db) : "";
+        const auto file = std::string(dbpath ? dbpath : "") + "sync/" + name + (dbext ? dbext : ".db");
+        struct stat info{};
+        std::string identity = name + '\0';
+        if (::stat(file.c_str(), &info) == 0) {
+            identity += std::to_string(info.st_dev) + ':' + std::to_string(info.st_ino) + ':' +
+                        std::to_string(info.st_size) + ':' + std::to_string(info.st_mtim.tv_sec) + '.' +
+                        std::to_string(info.st_mtim.tv_nsec);
+        } else identity += "missing";
+        hash = fnv(hash, identity);
+        hash ^= 0xff; hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+std::optional<std::vector<SearchPackage>> load_search_corpus(const std::filesystem::path& path,
+                                                             std::uint64_t signature) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size < kSearchCorpusMagic.size() + 24 || size > 256 * 1024 * 1024) return std::nullopt;
+    std::ifstream input(path, std::ios::binary);
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) return std::nullopt;
+    std::string_view view(bytes);
+    if (!view.starts_with(kSearchCorpusMagic)) return std::nullopt;
+    const auto integer = [](std::string_view data) {
+        std::uint64_t value{};
+        for (unsigned int i = 0; i < 8; ++i)
+            value |= static_cast<std::uint64_t>(static_cast<unsigned char>(data[i])) << (8 * i);
+        return value;
+    };
+    const auto body = view.substr(0, view.size() - 8);
+    if (integer(view.substr(view.size() - 8)) != fnv(14695981039346656037ULL, body)) return std::nullopt;
+    auto rest = body.substr(kSearchCorpusMagic.size());
+    if (integer(rest) != signature) return std::nullopt;
+    const auto count = integer(rest.substr(8));
+    rest.remove_prefix(16);
+    if (count > rest.size() / 4) return std::nullopt;
+    std::vector<SearchPackage> packages(static_cast<std::size_t>(count));
+    for (auto& package : packages) {
+        for (auto* field : {&package.name, &package.version, &package.desc, &package.origin_db}) {
+            const auto end = rest.find('\0');
+            if (end == std::string_view::npos) return std::nullopt;
+            field->assign(rest.substr(0, end));
+            rest.remove_prefix(end + 1);
+        }
+    }
+    if (!rest.empty()) return std::nullopt;
+    return packages;
+}
+
+void save_search_corpus(const std::filesystem::path& path, std::uint64_t signature,
+                        const std::vector<SearchPackage>& packages) {
+    std::string bytes(kSearchCorpusMagic);
+    const auto append = [&](std::uint64_t value) {
+        for (unsigned int i = 0; i < 8; ++i) bytes.push_back(static_cast<char>((value >> (8 * i)) & 0xff));
+    };
+    append(signature);
+    append(packages.size());
+    for (const auto& package : packages) {
+        for (const auto* field : {&package.name, &package.version, &package.desc, &package.origin_db}) {
+            if (field->find('\0') != std::string::npos) return; // not representable; skip caching
+            bytes += *field;
+            bytes.push_back('\0');
+        }
+    }
+    append(fnv(14695981039346656037ULL, bytes));
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return;
+    const auto temporary = path.string() + ".tmp-" + std::to_string(getpid());
+    {
+        std::ofstream output(temporary, std::ios::binary);
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        output.flush();
+        if (!output) { std::filesystem::remove(temporary, ec); return; }
+    }
+    std::filesystem::rename(temporary, path, ec);
+    if (ec) std::filesystem::remove(temporary, ec);
+}
+
+} // namespace
+
 std::vector<SearchPackage> get_sync_search_packages() {
     if (!g_handle) throw alpm_error("libalpm not initialized");
+    const auto signature = search_corpus_signature();
+    const auto cache = search_corpus_path();
+    if (auto cached = load_search_corpus(cache, signature)) return std::move(*cached);
     std::vector<SearchPackage> result;
     for (auto* it = alpm_get_syncdbs(g_handle); it; it = it->next) {
         auto* db = static_cast<alpm_db_t*>(it->data);
@@ -1137,6 +1276,7 @@ std::vector<SearchPackage> get_sync_search_packages() {
                               description ? description : "", repository ? repository : ""});
         }
     }
+    save_search_corpus(cache, signature, result);
     return result;
 }
 

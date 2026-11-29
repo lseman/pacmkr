@@ -64,7 +64,7 @@ std::vector<Result> search(const std::string& query, unsigned int limit) {
     for (const auto& pkg : aur_packages) {
         candidates.push_back({Source::AUR, pkg.name, pkg.version,
                               pkg.desc.empty() ? std::nullopt : std::optional(pkg.desc),
-                              "aur", 0.0, pkg.numvotes, pkg.popularity});
+                              "aur", 0.0, pkg.numvotes, pkg.popularity, pkg.outofdate_ts != 0});
         documents.emplace_back(pkg.name, pkg.desc);
     }
 

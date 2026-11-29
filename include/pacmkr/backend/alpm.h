@@ -78,6 +78,8 @@ std::vector<Package> get_local_packages();
 
 /// Name and version of every installed package, without reading its metadata.
 std::vector<std::pair<std::string, std::string>> list_local_versions();
+/// Same answer from local database directory names only (cheaper; no desc parsing).
+std::vector<std::pair<std::string, std::string>> list_local_versions_fast();
 
 /// pacman's -t test: nothing installed requires the package, nor (with
 /// check_optional) optionally requires it.

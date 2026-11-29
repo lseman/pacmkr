@@ -1,6 +1,7 @@
 #include "pacmkr/backend/aur_cache.h"
 #include "pacmkr/core/error.h"
 #include "pacmkr/core/bm25_search.h"
+#include <future>
 #include "pacmkr/app/terminal.h"
 
 #include <zlib.h>
@@ -564,11 +565,49 @@ std::optional<nlohmann::json> get(const std::string& name) {
     return std::nullopt;
 }
 
+// Metadata documents and the signature binding a persisted index to them,
+// the name catalog generation and negative info answers.
+static std::pair<std::vector<bm25::Index::Item>, std::uint64_t> rank_inputs() {
+    std::vector<bm25::Index::Item> name_items;
+    name_items.reserve(g_aur_data.size());
+    for (const auto& [name, pkg] : g_aur_data) {
+        const auto description = pkg.find("Description");
+        name_items.emplace_back(name, description != pkg.end() && description->is_string()
+            ? description->get<std::string>() : "");
+    }
+    std::string excluded;
+    for (const auto& [name, timestamp] : g_checked) {
+        (void)timestamp;
+        if (!g_aur_data.contains(name)) excluded += name + '\n';
+    }
+    const auto signature = bm25::Index::fingerprint(name_items) ^ g_names_signature ^ names_signature(excluded);
+    return {std::move(name_items), signature};
+}
+static std::filesystem::path rank_index_path() {
+    return get_cache_path().parent_path() / "aur-search.index";
+}
+
 std::vector<SearchResult> search(const std::string& query, unsigned int limit, SortOrder order) {
     if (limit == 0 || bm25::tokenize(query).empty()) return {};
+    // Decoding the persisted index does not depend on the metadata cache, so
+    // overlap it with init(); its fingerprint is validated afterwards.
+    std::future<std::optional<std::pair<bm25::Index, std::uint64_t>>> prefetched;
+    if (!g_rank_index)
+        prefetched = std::async(std::launch::async, [path = rank_index_path()] { return bm25::Index::load_any(path); });
+    init(); // no-op when already initialized
 
-    load_names();
     discover_descriptions(query);
+    // A valid persisted index already covers the name catalog, so the
+    // catalog is read only when the index must be (re)built.
+    std::optional<std::uint64_t> tried_signature;
+    if (prefetched.valid()) {
+        auto loaded = prefetched.get();
+        if (!g_rank_index && g_search_index_complete && g_names_signature) {
+            tried_signature = rank_inputs().second;
+            if (loaded && loaded->second == *tried_signature) g_rank_index = std::move(loaded->first);
+        }
+    }
+    if (!g_rank_index) load_names();
 
     // A new installation has no checked packages for incremental_update().
     // Bootstrap lazily so ordinary non-search commands do not download the index.
@@ -590,20 +629,9 @@ std::vector<SearchResult> search(const std::string& query, unsigned int limit, S
 
     // Phase 1: rank names and already-cached descriptions without network I/O.
     if (!g_rank_index) {
-        std::vector<bm25::Index::Item> name_items;
-        name_items.reserve(g_aur_data.size());
-        for (const auto& [name, pkg] : g_aur_data) {
-            name_items.emplace_back(name, pkg.contains("Description") && pkg["Description"].is_string()
-                ? pkg["Description"].get<std::string>() : "");
-        }
-        std::string excluded;
-        for (const auto& [name, timestamp] : g_checked) {
-            (void)timestamp;
-            if (!g_aur_data.contains(name)) excluded += name + '\n';
-        }
-        const auto signature = bm25::Index::fingerprint(name_items) ^ g_names_signature ^ names_signature(excluded);
-        const auto index_path = get_cache_path().parent_path() / "aur-search.index";
-        g_rank_index = bm25::Index::load(index_path, signature);
+        auto [name_items, signature] = rank_inputs();
+        const auto index_path = rank_index_path();
+        if (signature != tried_signature) g_rank_index = bm25::Index::load(index_path, signature);
         if (!g_rank_index) {
             // Merge sorted metadata with the compact catalog only when the
             // persisted index is missing or stale, never on ordinary startup.

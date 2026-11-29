@@ -9,6 +9,9 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <string_view>
+#include <vector>
+#include <cctype>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -21,7 +24,10 @@ std::mutex output_mutex;
 bool live_line_open = false;
 std::size_t live_transfer_rows = 0;
 
+ColorMode color_mode = ColorMode::Auto;
+
 bool color_enabled() {
+    if (color_mode != ColorMode::Auto) return color_mode == ColorMode::Always;
     static const bool enabled = [] {
         const char* no_color = std::getenv("NO_COLOR");
         return !(no_color && *no_color);
@@ -91,6 +97,132 @@ int width() {
     winsize ws{};
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 20) return ws.ws_col;
     return 80;
+}
+
+void set_color_mode(ColorMode mode) { color_mode = mode; }
+bool colors() { return color_enabled(); }
+
+namespace {
+constexpr std::string_view kReset = "\033[0m";
+
+// Byte ranges of `text` containing a query word (2+ characters), merged.
+std::vector<std::pair<std::size_t, std::size_t>> match_spans(std::string_view text, std::string_view query) {
+    const auto lower = [](std::string_view value) {
+        std::string result(value);
+        for (auto& c : result) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return result;
+    };
+    const auto haystack = lower(text);
+    const auto needle_source = lower(query);
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    for (std::size_t start = 0; start < needle_source.size();) {
+        if (!std::isalnum(static_cast<unsigned char>(needle_source[start]))) { ++start; continue; }
+        auto end = start;
+        while (end < needle_source.size() && std::isalnum(static_cast<unsigned char>(needle_source[end]))) ++end;
+        const std::string_view word(needle_source.data() + start, end - start);
+        if (word.size() >= 2)
+            for (auto at = haystack.find(word); at != std::string::npos; at = haystack.find(word, at + word.size()))
+                spans.emplace_back(at, at + word.size());
+        start = end;
+    }
+    std::sort(spans.begin(), spans.end());
+    std::vector<std::pair<std::size_t, std::size_t>> merged;
+    for (const auto& span : spans) {
+        if (!merged.empty() && span.first <= merged.back().second)
+            merged.back().second = std::max(merged.back().second, span.second);
+        else merged.push_back(span);
+    }
+    return merged;
+}
+
+// `text` in `base` style with query matches emphasized; returns to `base`.
+std::string highlight(std::string_view text, std::string_view query, std::string_view base,
+                      std::string_view emphasis) {
+    std::string out;
+    std::size_t at = 0;
+    for (const auto& [begin, end] : match_spans(text, query)) {
+        out.append(text.substr(at, begin - at));
+        out.append(emphasis).append(text.substr(begin, end - begin)).append(kReset);
+        if (end < text.size()) out.append(base);
+        at = end;
+    }
+    out.append(text.substr(at));
+    return out;
+}
+
+bool utf8_continuation(unsigned char c) { return (c & 0xC0) == 0x80; }
+
+// Greedy word wrap by display cells; overlong words are kept whole.
+std::vector<std::string> wrap_words(std::string_view text, std::size_t cells) {
+    std::vector<std::string> lines;
+    std::string line;
+    std::size_t line_cells = 0;
+    for (std::size_t start = 0; start < text.size();) {
+        if (text[start] == ' ' || text[start] == '\t' || text[start] == '\n') { ++start; continue; }
+        auto end = start;
+        while (end < text.size() && text[end] != ' ' && text[end] != '\t' && text[end] != '\n') ++end;
+        const auto word = text.substr(start, end - start);
+        std::size_t word_cells = 0;
+        for (unsigned char c : word) word_cells += !utf8_continuation(c);
+        if (!line.empty() && cells && line_cells + 1 + word_cells > cells) {
+            lines.push_back(std::move(line));
+            line.clear();
+            line_cells = 0;
+        }
+        if (!line.empty()) { line += ' '; ++line_cells; }
+        line += word;
+        line_cells += word_cells;
+        start = end;
+    }
+    if (!line.empty()) lines.push_back(std::move(line));
+    return lines;
+}
+} // namespace
+
+std::string format_search_entry(const SearchEntry& entry, std::string_view query, bool color, int width) {
+    const auto style = [&](std::string_view code) { return color ? std::string(code) : std::string(); };
+    const auto reset_code = style(kReset);
+    const bool aur = entry.repository == "aur";
+    std::string out;
+    std::size_t indent = 4;
+    if (entry.number) {
+        const auto number = std::to_string(*entry.number);
+        const auto cells = std::max(entry.number_width, number.size());
+        out += std::string(cells - number.size(), ' ') + style("\033[1;33m") + number + reset_code + ' ';
+        indent = std::max<std::size_t>(indent, cells + 1);
+    }
+    out += style(aur ? "\033[1;34m" : "\033[1;35m") + entry.repository + reset_code;
+    out += style("\033[2m") + '/' + reset_code;
+    const auto name_style = style("\033[1m");
+    if (color) {
+        const auto name = highlight(entry.name, query, name_style, "\033[1;36m");
+        out += name.starts_with("\033") ? name : name_style + name;
+        if (!name.ends_with(kReset)) out += reset_code;
+    } else out += entry.name;
+    out += ' ' + style("\033[1;32m") + entry.version + reset_code;
+    if (entry.votes || entry.popularity) {
+        std::ostringstream popularity;
+        popularity << std::fixed << std::setprecision(2) << entry.popularity.value_or(0.0);
+        out += ' ' + style("\033[33m") + "(+" + std::to_string(entry.votes.value_or(0)) + ' ' +
+               popularity.str() + ')' + reset_code;
+    }
+    if (entry.out_of_date) out += ' ' + style("\033[1;31m") + "[out of date]" + reset_code;
+    if (entry.installed) {
+        out += ' ' + style("\033[1;36m") +
+               (*entry.installed == entry.version ? std::string("[installed]")
+                                                  : "[installed: " + *entry.installed + "]") + reset_code;
+    }
+    out += '\n';
+    if (!entry.description.empty()) {
+        const std::size_t cells = width > 0 && static_cast<std::size_t>(width) > indent + 20
+            ? static_cast<std::size_t>(width) - indent : 0;
+        for (const auto& line : wrap_words(entry.description, cells)) {
+            out += std::string(indent, ' ');
+            out += color ? highlight(line, query, "", "\033[1m") : line;
+            out += '\n';
+        }
+    }
+    return out;
 }
 
 std::string format_bytes(std::uint64_t bytes) {

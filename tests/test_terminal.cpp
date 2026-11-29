@@ -157,5 +157,43 @@ int main() {
     assert(plain.find("compiler output\n") != std::string::npos);
     assert(plain.find('\033') == std::string::npos);
     assert(plain.find('\r') == std::string::npos);
+    // Search entries: pacman-compatible plain layout, wrapping and colors.
+    {
+        pacmkr::terminal::SearchEntry entry;
+        entry.repository = "extra";
+        entry.name = "firefox";
+        entry.version = "161.0-1";
+        entry.description = "Fast, Private & Safe Web Browser";
+        entry.installed = "160.0-1";
+        assert(pacmkr::terminal::format_search_entry(entry, "firefox", false, 0) ==
+               "extra/firefox 161.0-1 [installed: 160.0-1]\n    Fast, Private & Safe Web Browser\n");
+        entry.installed = entry.version;
+        entry.description.clear();
+        assert(pacmkr::terminal::format_search_entry(entry, "", false, 0) == "extra/firefox 161.0-1 [installed]\n");
+
+        pacmkr::terminal::SearchEntry aur;
+        aur.repository = "aur";
+        aur.name = "firefox-sync";
+        aur.version = "1-1";
+        aur.votes = 12;
+        aur.popularity = 0.5;
+        aur.out_of_date = true;
+        aur.number = 3;
+        aur.number_width = 2;
+        aur.description = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
+        const auto wrapped = pacmkr::terminal::format_search_entry(aur, "sync", false, 30);
+        assert(wrapped.starts_with(" 3 aur/firefox-sync 1-1 (+12 0.50) [out of date]\n"));
+        for (std::size_t start = wrapped.find('\n') + 1; start < wrapped.size();) {
+            const auto end = wrapped.find('\n', start);
+            assert(wrapped.compare(start, 4, "    ") == 0);
+            assert(end - start <= 30 || wrapped.substr(start, end - start).find(' ', 4) == std::string::npos);
+            start = end + 1;
+        }
+        const auto colored = pacmkr::terminal::format_search_entry(aur, "SYNC", true, 0);
+        assert(colored.find("\033[1;36msync\033[0m") != std::string::npos); // case-insensitive match
+        assert(colored.find("\033[1;34maur") != std::string::npos);
+        assert(colored.find("\033[1;31m[out of date]") != std::string::npos);
+        assert(colored.find("\033[1m\033[0m") == std::string::npos); // no empty styled runs
+    }
     return 0;
 }

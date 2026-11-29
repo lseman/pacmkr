@@ -413,7 +413,15 @@ int main() {
     assert(chosen.first == 0);
     assert(fixture.lines({"-Qeq"}).contains("compiler"));
     assert(fixture.lines({"-Qeq"}).contains("compiler-library"));
-    assert(fixture.interact({"compiler"}, {{choose, "\n"}}).second.find(
+    // A terminal gets colorized results; compare their visible text.
+    const auto visible = [](std::string text) {
+        for (auto at = text.find('\033'); at != std::string::npos; at = text.find('\033', at)) {
+            const auto end = text.find('m', at);
+            text.erase(at, end == std::string::npos ? std::string::npos : end - at + 1);
+        }
+        return text;
+    };
+    assert(visible(fixture.interact({"compiler"}, {{choose, "\n"}}).second).find(
         "fixture/compiler 1.0-1 [installed]") != std::string::npos);
     assert(fixture.run({"-R", "--noconfirm", "compiler", "compiler-library"}).first == 0);
 

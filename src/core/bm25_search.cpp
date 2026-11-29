@@ -11,8 +11,8 @@
 
 namespace pacmkr::bm25 {
 
-std::vector<std::string_view> tokenize(std::string_view text) {
-    std::vector<std::string_view> tokens;
+static void tokenize_into(std::string_view text, std::vector<std::string_view>& tokens) {
+    tokens.clear();
     for (std::size_t start = 0; start < text.size();) {
         if (!std::isalnum(static_cast<unsigned char>(text[start]))) {
             ++start;
@@ -23,6 +23,11 @@ std::vector<std::string_view> tokenize(std::string_view text) {
         tokens.push_back(text.substr(start, end - start));
         start = end;
     }
+}
+
+std::vector<std::string_view> tokenize(std::string_view text) {
+    std::vector<std::string_view> tokens;
+    tokenize_into(text, tokens);
     return tokens;
 }
 
@@ -34,18 +39,40 @@ void append_integer(std::string& bytes, std::uint64_t value, unsigned int width)
     for (unsigned int i = 0; i < width; ++i) bytes.push_back(static_cast<char>((value >> (8 * i)) & 0xff));
 }
 
-bool append_string(std::string& bytes, const std::string& value) {
-    if (value.size() > std::numeric_limits<std::uint32_t>::max()) return false;
-    append_integer(bytes, value.size(), 4);
-    bytes += value;
-    return true;
-}
+constexpr std::string_view kMagic = "PACMKR-BM25-3\n";
 
-std::uint64_t checksum(std::string_view bytes) {
-    std::uint64_t hash = 14695981039346656037ULL;
-    for (unsigned char byte : bytes) { hash ^= byte; hash *= 1099511628211ULL; }
+// Word-at-a-time hash with four independent lanes: integrity checking a
+// multi-megabyte index must not cost more than decoding it.
+std::uint64_t fast_hash(std::string_view bytes, std::uint64_t seed = 14695981039346656037ULL) {
+    constexpr std::uint64_t k = 0x9E3779B97F4A7C15ULL;
+    const auto mix = [](std::uint64_t h, std::uint64_t w) {
+        h ^= w * 0xC2B2AE3D27D4EB4FULL;
+        h = (h << 31) | (h >> 33);
+        return h * k;
+    };
+    const auto load = [](const char* p) {
+        std::uint64_t w{};
+        for (unsigned int i = 0; i < 8; ++i) w |= static_cast<std::uint64_t>(static_cast<unsigned char>(p[i])) << (8 * i);
+        return w;
+    };
+    std::uint64_t lanes[4] = {seed, seed ^ k, seed + k, seed - k};
+    const char* p = bytes.data();
+    std::size_t size = bytes.size();
+    while (size >= 32) {
+        for (unsigned int lane = 0; lane < 4; ++lane) lanes[lane] = mix(lanes[lane], load(p + 8 * lane));
+        p += 32; size -= 32;
+    }
+    std::uint64_t hash = lanes[0] ^ ((lanes[1] << 7) | (lanes[1] >> 57)) ^
+                         ((lanes[2] << 13) | (lanes[2] >> 51)) ^ ((lanes[3] << 29) | (lanes[3] >> 35));
+    while (size >= 8) { hash = mix(hash, load(p)); p += 8; size -= 8; }
+    std::uint64_t tail{};
+    for (std::size_t i = 0; i < size; ++i) tail |= static_cast<std::uint64_t>(static_cast<unsigned char>(p[i])) << (8 * i);
+    hash = mix(hash, tail ^ (static_cast<std::uint64_t>(bytes.size()) << 56));
+    hash ^= hash >> 33; hash *= 0xFF51AFD7ED558CCDULL; hash ^= hash >> 33;
     return hash;
 }
+
+std::uint64_t checksum(std::string_view bytes) { return fast_hash(bytes); }
 
 struct Reader {
     std::string_view bytes;
@@ -63,10 +90,10 @@ struct Reader {
         value = static_cast<unsigned int>(number);
         return true;
     }
-    bool string(std::string& value) {
+    bool view(std::string_view& value) {
         std::uint64_t size{};
         if (!integer(size, 4) || size > bytes.size()) return false;
-        value.assign(bytes.substr(0, static_cast<std::size_t>(size)));
+        value = bytes.substr(0, static_cast<std::size_t>(size));
         bytes.remove_prefix(static_cast<std::size_t>(size));
         return true;
     }
@@ -121,19 +148,38 @@ double field_weight(unsigned int frequency, double length, double average) {
 } // namespace
 
 struct Index::Data {
+    // Flat, contiguous storage: loading is a validated decode with a handful
+    // of allocations rather than one heap node per term, label and posting.
     struct Document {
-        std::string label;
-        std::string normalized;
+        std::uint32_t label_offset{}, label_size{};
         unsigned int name_length{}, description_length{};
     };
     struct Posting {
-        std::size_t document{};
+        std::uint32_t document{};
         unsigned int name_frequency{}, description_frequency{};
     };
+    struct Term {
+        std::uint32_t text_offset{}, text_size{};
+        std::uint32_t posting_begin{}, posting_end{};
+    };
+    std::string labels;
     std::vector<Document> documents;
-    std::unordered_map<std::string, std::vector<Posting>> vocabulary;
+    std::string term_text;
+    std::vector<Term> terms; // sorted by text
+    std::vector<Posting> postings;
     double average_name{}, average_description{};
 
+    std::string_view label(std::size_t i) const {
+        return std::string_view(labels).substr(documents[i].label_offset, documents[i].label_size);
+    }
+    std::string_view text(const Term& term) const {
+        return std::string_view(term_text).substr(term.text_offset, term.text_size);
+    }
+    const Term* find(std::string_view text_value) const {
+        const auto it = std::lower_bound(terms.begin(), terms.end(), text_value,
+            [&](const Term& term, std::string_view value) { return text(term) < value; });
+        return it != terms.end() && text(*it) == text_value ? &*it : nullptr;
+    }
     void statistics() {
         average_name = average_description = 0.0;
         for (const auto& doc : documents) {
@@ -147,14 +193,44 @@ struct Index::Data {
     }
 };
 
+namespace {
+bool iequals(std::string_view a, std::string_view b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](unsigned char x, unsigned char y) {
+        return std::tolower(x) == std::tolower(y);
+    });
+}
+} // namespace
+
 Index::Index(std::span<const Item> items) {
     auto data = std::make_shared<Data>();
     data->documents.reserve(items.size());
+    // Lowercase every field into one arena sized up front so the borrowed
+    // token views stay valid; terms are then interned without copies.
+    std::size_t arena_size{}, label_size{};
     for (const auto& [label, description] : items) {
-        const auto index = data->documents.size();
-        Data::Document doc{label, lowercase(label)};
-        const auto normalized_description = lowercase(description);
-        auto names = tokenize(doc.normalized), descriptions = tokenize(normalized_description);
+        arena_size += label.size() + description.size();
+        label_size += label.size();
+    }
+    std::string arena;
+    arena.reserve(arena_size);
+    data->labels.reserve(label_size);
+    std::unordered_map<std::string_view, std::uint32_t> ids;
+    ids.reserve(items.size() * 2);
+    std::vector<std::vector<Data::Posting>> postings;
+    std::vector<std::string_view> names, descriptions;
+    for (const auto& [label, description] : items) {
+        const auto index = static_cast<std::uint32_t>(data->documents.size());
+        Data::Document doc{static_cast<std::uint32_t>(data->labels.size()), static_cast<std::uint32_t>(label.size())};
+        data->labels += label;
+        const auto lower = [&](const std::string& text) {
+            const auto start = arena.size();
+            for (unsigned char c : text) arena.push_back(static_cast<char>(std::tolower(c)));
+            return std::string_view(arena).substr(start, text.size());
+        };
+        const auto normalized_label = lower(label);
+        const auto normalized_description = lower(description);
+        tokenize_into(normalized_label, names);
+        tokenize_into(normalized_description, descriptions);
         doc.name_length = static_cast<unsigned int>(names.size());
         doc.description_length = static_cast<unsigned int>(descriptions.size());
         // Sort borrowed token views and merge field counts. The common
@@ -168,9 +244,26 @@ Index::Index(std::span<const Item> items) {
             unsigned int name_frequency{}, description_frequency{};
             while (n < names.size() && names[n] == term) { ++n; ++name_frequency; }
             while (d < descriptions.size() && descriptions[d] == term) { ++d; ++description_frequency; }
-            data->vocabulary[std::string(term)].push_back({index, name_frequency, description_frequency});
+            const auto [it, inserted] = ids.try_emplace(term, static_cast<std::uint32_t>(postings.size()));
+            if (inserted) postings.emplace_back();
+            postings[it->second].push_back({index, name_frequency, description_frequency});
         }
-        data->documents.push_back(std::move(doc));
+        data->documents.push_back(doc);
+    }
+    std::vector<std::pair<std::string_view, std::uint32_t>> sorted(ids.begin(), ids.end());
+    std::sort(sorted.begin(), sorted.end());
+    std::size_t text_size{}, posting_count{};
+    for (const auto& [term, id] : sorted) { text_size += term.size(); posting_count += postings[id].size(); }
+    data->term_text.reserve(text_size);
+    data->postings.reserve(posting_count);
+    data->terms.reserve(sorted.size());
+    for (const auto& [term, id] : sorted) {
+        const auto& list = postings[id];
+        data->terms.push_back({static_cast<std::uint32_t>(data->term_text.size()), static_cast<std::uint32_t>(term.size()),
+                               static_cast<std::uint32_t>(data->postings.size()),
+                               static_cast<std::uint32_t>(data->postings.size() + list.size())});
+        data->term_text += term;
+        data->postings.insert(data->postings.end(), list.begin(), list.end());
     }
     data->statistics();
     data_ = std::move(data);
@@ -189,14 +282,15 @@ std::vector<RankedResult> Index::search(std::string_view query, unsigned int lim
     for (const auto query_term : terms) {
         std::ranges::fill(names, 0.0);
         std::ranges::fill(descriptions, 0.0);
-        const auto literal = data_->vocabulary.find(std::string(query_term));
-        const auto df = literal == data_->vocabulary.end() ? 1 : literal->second.size();
+        const auto* literal = data_->find(query_term);
+        const std::size_t df = literal ? literal->posting_end - literal->posting_begin : 1;
         const auto frequency = static_cast<double>(std::max<std::size_t>(1, df));
         const auto idf = std::log1p((static_cast<double>(count) - frequency + 0.5) / (frequency + 0.5));
-        for (const auto& [term, postings] : data_->vocabulary) {
-            const auto quality = match_quality(query_term, term);
+        for (const auto& term : data_->terms) {
+            const auto quality = match_quality(query_term, data_->text(term));
             if (quality == 0.0) continue;
-            for (const auto& posting : postings) {
+            for (auto p = term.posting_begin; p < term.posting_end; ++p) {
+                const auto& posting = data_->postings[p];
                 const auto i = posting.document;
                 const auto& doc = data_->documents[i];
                 names[i] = std::max(names[i], quality * field_weight(posting.name_frequency, doc.name_length, data_->average_name));
@@ -209,20 +303,22 @@ std::vector<RankedResult> Index::search(std::string_view query, unsigned int lim
             scores[i] += idf * (2.0 * names[i] + descriptions[i]);
         }
     }
-    std::vector<RankedResult> results;
+    struct Candidate { double score; std::size_t index; bool exact; };
+    std::vector<Candidate> candidates;
     for (std::size_t i = 0; i < count; ++i)
-        if (matched[i] == terms.size()) results.push_back({data_->documents[i].label, scores[i], i});
-    const auto better = [&](const RankedResult& a, const RankedResult& b) {
-        const bool a_exact = data_->documents[a.index].normalized == normalized;
-        const bool b_exact = data_->documents[b.index].normalized == normalized;
-        if (a_exact != b_exact) return a_exact;
+        if (matched[i] == terms.size()) candidates.push_back({scores[i], i, iequals(data_->label(i), normalized)});
+    const auto better = [&](const Candidate& a, const Candidate& b) {
+        if (a.exact != b.exact) return a.exact;
         if (a.score != b.score) return a.score > b.score;
-        if (a.label != b.label) return a.label < b.label;
+        if (const auto la = data_->label(a.index), lb = data_->label(b.index); la != lb) return la < lb;
         return a.index < b.index;
     };
-    const auto keep = std::min(results.size(), static_cast<std::size_t>(limit));
-    std::partial_sort(results.begin(), results.begin() + keep, results.end(), better);
-    results.resize(keep);
+    const auto keep = std::min(candidates.size(), static_cast<std::size_t>(limit));
+    std::partial_sort(candidates.begin(), candidates.begin() + keep, candidates.end(), better);
+    std::vector<RankedResult> results;
+    results.reserve(keep);
+    for (std::size_t i = 0; i < keep; ++i)
+        results.push_back({std::string(data_->label(candidates[i].index)), candidates[i].score, candidates[i].index});
     return results;
 }
 
@@ -230,8 +326,8 @@ std::uint64_t Index::fingerprint(std::span<const Item> items) {
     std::uint64_t value = 14695981039346656037ULL;
     for (const auto& item : items) {
         for (const auto* field : {&item.first, &item.second}) {
-            for (unsigned char c : *field) { value ^= c; value *= 1099511628211ULL; }
-            value ^= 0xff; value *= 1099511628211ULL;
+            value = fast_hash(*field, value);
+            value ^= field->size() + 0xff; value *= 1099511628211ULL;
         }
     }
     return value;
@@ -239,20 +335,24 @@ std::uint64_t Index::fingerprint(std::span<const Item> items) {
 
 bool Index::save(const std::filesystem::path& path, std::uint64_t signature) const {
     if (data_->documents.size() > std::numeric_limits<std::uint32_t>::max() ||
-        data_->vocabulary.size() > std::numeric_limits<std::uint32_t>::max()) return false;
-    std::string bytes{"PACMKR-BM25-2\n"};
+        data_->terms.size() > std::numeric_limits<std::uint32_t>::max()) return false;
+    std::string bytes{kMagic};
     append_integer(bytes, signature, 8);
     append_integer(bytes, data_->documents.size(), 4);
-    append_integer(bytes, data_->vocabulary.size(), 4);
-    for (const auto& doc : data_->documents) {
-        if (!append_string(bytes, doc.label)) return false;
+    append_integer(bytes, data_->terms.size(), 4);
+    for (std::size_t i = 0; i < data_->documents.size(); ++i) {
+        const auto& doc = data_->documents[i];
+        append_integer(bytes, doc.label_size, 4);
+        bytes += data_->label(i);
         append_integer(bytes, doc.name_length, 4);
         append_integer(bytes, doc.description_length, 4);
     }
-    for (const auto& [term, postings] : data_->vocabulary) {
-        if (!append_string(bytes, term)) return false;
-        append_integer(bytes, postings.size(), 4);
-        for (const auto& posting : postings) {
+    for (const auto& term : data_->terms) {
+        append_integer(bytes, term.text_size, 4);
+        bytes += data_->text(term);
+        append_integer(bytes, term.posting_end - term.posting_begin, 4);
+        for (auto p = term.posting_begin; p < term.posting_end; ++p) {
+            const auto& posting = data_->postings[p];
             append_integer(bytes, posting.document, 4);
             append_integer(bytes, posting.name_frequency, 4);
             append_integer(bytes, posting.description_frequency, 4);
@@ -278,59 +378,67 @@ bool Index::save(const std::filesystem::path& path, std::uint64_t signature) con
 }
 
 std::optional<Index> Index::load(const std::filesystem::path& path, std::uint64_t signature) {
+    auto loaded = load_any(path);
+    if (!loaded || loaded->second != signature) return std::nullopt;
+    return std::move(loaded->first);
+}
+
+std::optional<std::pair<Index, std::uint64_t>> Index::load_any(const std::filesystem::path& path) {
     std::error_code ec;
     const auto bytes = std::filesystem::file_size(path, ec);
-    constexpr std::string_view magic = "PACMKR-BM25-2\n";
-    if (ec || bytes < magic.size() + 24 || bytes > 128 * 1024 * 1024) return std::nullopt;
+    if (ec || bytes < kMagic.size() + 24 || bytes > 128 * 1024 * 1024) return std::nullopt;
     std::ifstream input(path, std::ios::binary);
     std::string contents(static_cast<std::size_t>(bytes), '\0');
     if (!input.read(contents.data(), static_cast<std::streamsize>(contents.size()))) return std::nullopt;
-    if (!contents.starts_with(magic)) return std::nullopt;
+    if (!contents.starts_with(kMagic)) return std::nullopt;
     Reader trailer{std::string_view(contents).substr(contents.size() - 8)};
     std::uint64_t digest{};
     if (!trailer.integer(digest, 8) || checksum(std::string_view(contents).substr(0, contents.size() - 8)) != digest)
         return std::nullopt;
-    Reader reader{std::string_view(contents).substr(magic.size(), contents.size() - magic.size() - 8)};
+    Reader reader{std::string_view(contents).substr(kMagic.size(), contents.size() - kMagic.size() - 8)};
     std::uint64_t stored{}, documents{}, terms{};
-    if (!reader.integer(stored, 8) || stored != signature || !reader.integer(documents, 4) ||
+    if (!reader.integer(stored, 8) || !reader.integer(documents, 4) ||
         !reader.integer(terms, 4) || documents > reader.bytes.size() / 12 || terms > reader.bytes.size() / 8)
         return std::nullopt;
     auto data = std::make_shared<Data>();
     data->documents.reserve(static_cast<std::size_t>(documents));
     for (std::size_t i = 0; i < documents; ++i) {
         Data::Document doc;
-        if (!reader.string(doc.label) || !reader.integer(doc.name_length) || !reader.integer(doc.description_length))
+        std::string_view label;
+        if (!reader.view(label) || !reader.integer(doc.name_length) || !reader.integer(doc.description_length))
             return std::nullopt;
-        doc.normalized = lowercase(doc.label);
-        data->documents.push_back(std::move(doc));
+        doc.label_offset = static_cast<std::uint32_t>(data->labels.size());
+        doc.label_size = static_cast<std::uint32_t>(label.size());
+        data->labels += label;
+        data->documents.push_back(doc);
     }
-    data->vocabulary.reserve(static_cast<std::size_t>(terms));
-    std::size_t total_postings{};
+    data->terms.reserve(static_cast<std::size_t>(terms));
     for (std::size_t i = 0; i < terms; ++i) {
-        std::string term;
+        std::string_view term;
         std::uint64_t count{};
-        if (!reader.string(term) || !reader.integer(count, 4) || term.empty() || count > documents ||
-            count > reader.bytes.size() / 12 || total_postings + count > bytes / 12 ||
-            data->vocabulary.contains(term)) return std::nullopt;
-        auto& postings = data->vocabulary[term];
-        postings.reserve(static_cast<std::size_t>(count));
+        if (!reader.view(term) || !reader.integer(count, 4) || term.empty() || count > documents ||
+            count > reader.bytes.size() / 12 ||
+            (!data->terms.empty() && data->text(data->terms.back()) >= term)) return std::nullopt;
+        const auto begin = static_cast<std::uint32_t>(data->postings.size());
+        data->terms.push_back({static_cast<std::uint32_t>(data->term_text.size()), static_cast<std::uint32_t>(term.size()),
+                               begin, static_cast<std::uint32_t>(begin + count)});
+        data->term_text += term;
         for (std::size_t j = 0; j < count; ++j) {
             Data::Posting p;
             std::uint64_t document{};
             if (!reader.integer(document, 4) || document >= documents) return std::nullopt;
-            p.document = static_cast<std::size_t>(document);
+            p.document = static_cast<std::uint32_t>(document);
             if (!reader.integer(p.name_frequency) || !reader.integer(p.description_frequency) ||
                 (p.name_frequency == 0 && p.description_frequency == 0) ||
-                (!postings.empty() && p.document <= postings.back().document)) return std::nullopt;
+                (j > 0 && p.document <= data->postings.back().document)) return std::nullopt;
             const auto& doc = data->documents[p.document];
             if (p.name_frequency > doc.name_length || p.description_frequency > doc.description_length) return std::nullopt;
-            postings.push_back(p);
+            data->postings.push_back(p);
         }
-        total_postings += count;
     }
     if (!reader.bytes.empty()) return std::nullopt;
     data->statistics();
-    return Index{std::move(data)};
+    return std::pair{Index{std::move(data)}, stored};
 }
 
 std::vector<RankedResult> search(std::string_view query,

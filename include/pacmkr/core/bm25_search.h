@@ -41,6 +41,9 @@ public:
     /// Stale, old-format or malformed data is ignored. Writes are atomic.
     bool save(const std::filesystem::path& path, std::uint64_t fingerprint) const;
     static std::optional<Index> load(const std::filesystem::path& path, std::uint64_t fingerprint);
+    /// Load without knowing the fingerprint yet; returns the stored one so
+    /// the caller can validate it once its corpus is known.
+    static std::optional<std::pair<Index, std::uint64_t>> load_any(const std::filesystem::path& path);
     static std::uint64_t fingerprint(std::span<const Item> items);
 private:
     struct Data;

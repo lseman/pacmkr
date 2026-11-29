@@ -18,6 +18,7 @@ struct Result {
     double relevance_score{0.0}; // BM25 search relevance score
     unsigned int numvotes{0};    // For AUR packages
     double popularity{0.0};      // For AUR packages
+    bool out_of_date{false};     // For AUR packages flagged out of date
 };
 
 /// Search both repositories and AUR, returning unified results sorted by relevance.
