@@ -28,6 +28,12 @@ int main() {
         assert(request.get_param_value("by") == "name-desc");
         const auto term = request.get_param_value("arg");
         if (term == "broken") { response.status = 503; return; }
+        if (term == "everything") {
+            // The AUR reports this with HTTP 200.
+            response.set_content(R"({"type":"error","error":"Too many package results.","results":[]})",
+                                 "application/json");
+            return;
+        }
         if (term == "malformed") {
             response.set_content(R"({"type":"search","results":[{"Name":12}]})", "application/json");
             return;
@@ -97,6 +103,16 @@ int main() {
     init();
     assert(search("galactic catalog").front().name == "delta");
     assert(requests == count); // discovery survives process/cache reload
+    // A refused broad term is remembered instead of asked again, across
+    // reloads, and does not block discovery through the other query words.
+    assert(search("everything").empty());
+    assert(requests == count + 1);
+    assert(search("everything").empty());
+    shutdown();
+    init();
+    assert(search("everything").empty());
+    assert(search("everything galactic").empty()); // AND ranking still applies
+    assert(requests == count + 1);
     // Negative info answers override the complete name catalog, including a
     // persisted index already built from that catalog. A later positive answer
     // makes the package searchable again.

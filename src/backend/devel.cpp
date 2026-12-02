@@ -17,7 +17,6 @@
 #include <sstream>
 #include <iostream>
 
-#include <httplib.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <sys/file.h>
@@ -134,12 +133,10 @@ std::optional<std::string> fetch_srcinfo(const std::string& name) {
     const auto info = aur_rpc::info({name});
     if (!info.failures.empty() || info.packages.empty()) return {};
     const auto base = info.packages.front().at("PackageBase").get<std::string>();
-    httplib::Client cli(aur_rpc::origin());
-    cli.set_connection_timeout(std::chrono::seconds(5));
-    cli.set_read_timeout(std::chrono::seconds(15));
-    auto res = cli.Get("/cgit/aur.git/plain/.SRCINFO?h=" + detail::url_encode(base));
-    if (!res || res->status != 200) return std::nullopt;
-    return res->body;
+    auto response = aur_rpc::download("/cgit/aur.git/plain/.SRCINFO?h=" + detail::url_encode(base),
+                                      std::chrono::seconds(5), std::chrono::seconds(15));
+    if (response.status != 200) return std::nullopt;
+    return std::move(response.body);
 }
 
 struct Heads {

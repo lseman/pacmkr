@@ -50,8 +50,9 @@ if(PACMKR_USE_OPENSSL)
 endif()
 
 # ─── Main binary ─────────────────────────────────────────────────────
+# Everything except the entry point. The executable and the tests link these
+# objects, so each source compiles once however many targets use it.
 set(PACMKR_SOURCES
-    src/app/main.cpp
     src/app/operations.cpp
     src/app/terminal.cpp
     src/app/json_output.cpp
@@ -87,7 +88,8 @@ set(PACMKR_SOURCES
     src/app/cli.cpp
 )
 
-add_executable(pacmkr ${PACMKR_SOURCES})
+add_library(pacmkr_core STATIC ${PACMKR_SOURCES})
+add_executable(pacmkr src/app/main.cpp)
 
 add_executable(pacmkr-repo
     src/repo/main.cpp
@@ -98,225 +100,61 @@ target_include_directories(pacmkr-repo PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-target_link_libraries(pacmkr PRIVATE third_party pacmkr_project_options)
+target_link_libraries(pacmkr_core PUBLIC third_party pacmkr_project_options)
+target_link_libraries(pacmkr PRIVATE pacmkr_core)
 target_link_libraries(pacmkr-repo PRIVATE pacmkr_project_options)
-target_include_directories(pacmkr PRIVATE
+target_include_directories(pacmkr_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 
 # Preserve the domain layout in IDE project views.
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR}/src PREFIX "Source" FILES
-    ${PACMKR_SOURCES}
+    ${PACMKR_SOURCES} src/app/main.cpp
 )
 
 if(CMAKE_SYSTEM_NAME MATCHES "Linux")
     find_library(ALPM_LIBRARY NAMES alpm REQUIRED)
-    target_include_directories(pacmkr PRIVATE /usr/include)
     find_package(ZLIB REQUIRED)
-    target_link_libraries(pacmkr PRIVATE ${ALPM_LIBRARY} ZLIB::ZLIB pthread)
+    target_link_libraries(pacmkr_core PUBLIC ${ALPM_LIBRARY} ZLIB::ZLIB pthread)
 endif()
 
 # ─── Tests ───────────────────────────────────────────────────────────
 if(PACMKR_BUILD_TESTS)
     enable_testing()
 
-    add_executable(test_aur_rpc tests/test_aur_rpc.cpp src/backend/aur_rpc.cpp)
-    add_executable(test_resolver tests/test_resolver.cpp
-        src/backend/deps.cpp src/backend/resolver.cpp src/backend/dep_graph.cpp src/backend/aur.cpp
-        src/backend/aur_rpc.cpp src/backend/aur_git.cpp src/backend/aur_cache.cpp src/build/scheduler.cpp
-        src/core/bm25_search.cpp src/core/fuzzy_search.cpp src/core/maintainer_watch.cpp
-        src/app/json_output.cpp src/app/terminal.cpp)
-    foreach(test_target test_aur_rpc test_resolver)
-        target_include_directories(${test_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-        target_compile_options(${test_target} PRIVATE -UNDEBUG)
-        target_link_libraries(${test_target} PRIVATE third_party pacmkr_project_options pthread)
+    # Tests keep assertions in every build type. A test may define its own
+    # stand-ins for core functions: the linker then leaves out the real object.
+    function(pacmkr_add_test name)
+        add_executable(test_${name} tests/test_${name}.cpp ${ARGN})
+        target_compile_options(test_${name} PRIVATE -UNDEBUG)
+        target_link_libraries(test_${name} PRIVATE pacmkr_core)
+        add_test(NAME ${name} COMMAND test_${name})
+    endfunction()
+
+    foreach(name IN ITEMS
+            alpm_integration aur_git aur_review aur_rpc aur_search bm25 build_pipeline
+            checkpoint chroot cli cli_integration deps devel devel_build hybrid_search
+            maintainer_watch optimize package_policy pkgbuild provider_cli resolver
+            scheduler source terminal)
+        pacmkr_add_test(${name})
     endforeach()
-    target_link_libraries(test_resolver PRIVATE ${ALPM_LIBRARY} ZLIB::ZLIB)
-    add_test(NAME aur_rpc COMMAND test_aur_rpc)
-    add_test(NAME resolver COMMAND test_resolver)
+    pacmkr_add_test(local_repo src/backend/local_repo.cpp)
+
+    # These drive the real executable.
+    foreach(name IN ITEMS cli_integration package_policy provider_cli)
+        target_compile_definitions(test_${name} PRIVATE PACMKR_TEST_EXECUTABLE="$<TARGET_FILE:pacmkr>")
+        add_dependencies(test_${name} pacmkr)
+    endforeach()
+
     set_tests_properties(aur_rpc resolver PROPERTIES TIMEOUT 60)
-    add_executable(test_provider_cli tests/test_provider_cli.cpp)
-    target_compile_options(test_provider_cli PRIVATE -UNDEBUG)
-    target_link_libraries(test_provider_cli PRIVATE third_party pacmkr_project_options pthread)
-    target_compile_definitions(test_provider_cli PRIVATE PACMKR_TEST_EXECUTABLE="$<TARGET_FILE:pacmkr>")
-    add_dependencies(test_provider_cli pacmkr)
-    add_test(NAME provider_cli COMMAND test_provider_cli)
     set_tests_properties(provider_cli PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
-
-    add_executable(test_aur_git tests/test_aur_git.cpp src/backend/aur_git.cpp src/build/scheduler.cpp src/app/terminal.cpp)
-    add_executable(test_scheduler tests/test_scheduler.cpp src/build/scheduler.cpp src/app/terminal.cpp)
-    foreach(test_target test_aur_git test_scheduler)
-        target_include_directories(${test_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-        target_compile_options(${test_target} PRIVATE -UNDEBUG)
-        target_link_libraries(${test_target} PRIVATE pacmkr_project_options)
-    endforeach()
-    add_test(NAME aur_git COMMAND test_aur_git)
-    add_test(NAME scheduler COMMAND test_scheduler)
-
-    add_library(pacmkr_build_test_core STATIC
-        src/build/build.cpp src/build/artifact_cache.cpp src/build/scheduler.cpp src/build/pkgbuild.cpp
-        src/build/provenance.cpp src/build/checkpoint.cpp src/build/chroot.cpp src/backend/devel.cpp src/backend/aur_rpc.cpp
-        src/core/optimize.cpp src/core/pacman_config.cpp src/backend/dep_graph.cpp src/app/terminal.cpp)
-    target_include_directories(pacmkr_build_test_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(pacmkr_build_test_core PUBLIC third_party pacmkr_project_options)
-    add_executable(test_build_pipeline tests/test_build_pipeline.cpp)
-    target_compile_options(test_build_pipeline PRIVATE -UNDEBUG)
-    target_link_libraries(test_build_pipeline PRIVATE pacmkr_build_test_core)
-    add_test(NAME build_pipeline COMMAND test_build_pipeline)
-    add_executable(test_checkpoint tests/test_checkpoint.cpp)
-    target_compile_options(test_checkpoint PRIVATE -UNDEBUG)
-    target_link_libraries(test_checkpoint PRIVATE pacmkr_build_test_core)
-    add_test(NAME checkpoint COMMAND test_checkpoint)
-    set_tests_properties(checkpoint PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-    add_executable(test_chroot tests/test_chroot.cpp)
-    target_compile_options(test_chroot PRIVATE -UNDEBUG)
-    target_link_libraries(test_chroot PRIVATE pacmkr_build_test_core)
-    add_test(NAME chroot COMMAND test_chroot)
-    set_tests_properties(chroot PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
-    add_executable(test_devel_build tests/test_devel_build.cpp)
-    target_compile_options(test_devel_build PRIVATE -UNDEBUG)
-    target_link_libraries(test_devel_build PRIVATE pacmkr_build_test_core)
-    add_test(NAME devel_build COMMAND test_devel_build)
+    set_tests_properties(checkpoint chroot PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     set_tests_properties(devel_build PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
+    set_tests_properties(scheduler cli_integration package_policy PROPERTIES TIMEOUT 45)
 
-    add_executable(test_bm25 tests/test_bm25.cpp src/core/bm25_search.cpp)
-    target_include_directories(test_bm25 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_options(test_bm25 PRIVATE -UNDEBUG)
-    target_link_libraries(test_bm25 PRIVATE pacmkr_project_options)
-    add_test(NAME bm25 COMMAND test_bm25)
-
-    add_executable(test_hybrid_search tests/test_hybrid_search.cpp
-        src/backend/hybrid_search.cpp src/core/bm25_search.cpp)
-    target_include_directories(test_hybrid_search PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_options(test_hybrid_search PRIVATE -UNDEBUG)
-    target_link_libraries(test_hybrid_search PRIVATE third_party pacmkr_project_options)
-    add_test(NAME hybrid_search COMMAND test_hybrid_search)
-
-    add_executable(test_aur_search tests/test_aur_search.cpp
-        src/backend/aur_cache.cpp src/backend/aur_rpc.cpp src/core/bm25_search.cpp src/app/terminal.cpp)
-    target_include_directories(test_aur_search PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_options(test_aur_search PRIVATE -UNDEBUG)
-    target_link_libraries(test_aur_search PRIVATE third_party pacmkr_project_options ZLIB::ZLIB)
-    add_test(NAME aur_search COMMAND test_aur_search)
-
-    add_executable(benchmark_search EXCLUDE_FROM_ALL
-        tests/benchmark_search.cpp src/core/bm25_search.cpp)
-    target_include_directories(benchmark_search PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(benchmark_search PRIVATE pacmkr_project_options)
-
-    add_executable(test_maintainer_watch tests/test_maintainer_watch.cpp src/core/maintainer_watch.cpp)
-    target_include_directories(test_maintainer_watch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_options(test_maintainer_watch PRIVATE -UNDEBUG)
-    target_link_libraries(test_maintainer_watch PRIVATE pacmkr_project_options)
-    add_test(NAME maintainer_watch COMMAND test_maintainer_watch)
-
-    add_executable(test_devel tests/test_devel.cpp src/backend/devel.cpp src/backend/aur_rpc.cpp)
-    target_include_directories(test_devel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_options(test_devel PRIVATE -UNDEBUG)
-    target_link_libraries(test_devel PRIVATE third_party pacmkr_project_options)
-    add_test(NAME devel COMMAND test_devel)
-
-    add_executable(test_terminal tests/test_terminal.cpp src/app/terminal.cpp)
-    target_include_directories(test_terminal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_options(test_terminal PRIVATE -UNDEBUG)
-    target_link_libraries(test_terminal PRIVATE pacmkr_project_options)
-    add_test(NAME terminal COMMAND test_terminal)
-
-    add_executable(test_deps tests/test_deps.cpp src/backend/dep_graph.cpp)
-    target_include_directories(test_deps PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    add_executable(test_pkgbuild tests/test_pkgbuild.cpp src/build/pkgbuild.cpp)
-    add_executable(test_cli
-        tests/test_cli.cpp
-        src/app/cli.cpp
-        src/app/operations.cpp
-        src/core/pacman_config.cpp
-    )
-    add_executable(test_optimize
-        tests/test_optimize.cpp
-        src/core/optimize.cpp
-    )
-    add_executable(test_alpm_integration
-        tests/test_alpm_integration.cpp
-        src/backend/alpm.cpp
-        src/app/terminal.cpp
-        src/core/pacman_config.cpp
-        src/core/package.cpp
-    )
-    add_executable(test_source
-        tests/test_source.cpp
-        src/build/source.cpp
-        src/build/pkgbuild.cpp
-        src/app/terminal.cpp
-    )
-    add_executable(test_cli_integration
-        tests/test_cli_integration.cpp
-        src/backend/alpm.cpp
-        src/app/terminal.cpp
-        src/core/pacman_config.cpp
-        src/core/package.cpp
-    )
-    add_executable(test_package_policy
-        tests/test_package_policy.cpp
-        src/core/package.cpp
-        src/app/terminal.cpp
-    )
-    add_executable(test_local_repo
-        tests/test_local_repo.cpp
-        src/backend/local_repo.cpp
-        src/core/optimize.cpp
-    )
-    add_executable(test_aur_review
-        tests/test_aur_review.cpp
-        src/backend/aur_review.cpp
-        src/app/terminal.cpp
-    )
-    target_include_directories(test_optimize PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
-    target_include_directories(test_pkgbuild PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_include_directories(test_cli PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_CURRENT_BINARY_DIR}/generated
-    )
-    target_include_directories(test_alpm_integration PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
-    target_include_directories(test_source PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_include_directories(test_cli_integration PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(test_cli_integration PRIVATE third_party)
-    target_include_directories(test_package_policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_link_libraries(test_package_policy PRIVATE third_party)
-    target_compile_definitions(test_package_policy PRIVATE PACMKR_TEST_EXECUTABLE="$<TARGET_FILE:pacmkr>")
-    add_dependencies(test_package_policy pacmkr)
-    target_include_directories(test_local_repo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_include_directories(test_aur_review PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_definitions(test_cli_integration PRIVATE PACMKR_TEST_EXECUTABLE="$<TARGET_FILE:pacmkr>")
-    add_dependencies(test_cli_integration pacmkr)
-    foreach(test_target test_deps test_pkgbuild test_cli test_optimize test_alpm_integration test_source test_cli_integration test_local_repo test_aur_review test_package_policy)
-        target_compile_options(${test_target} PRIVATE -UNDEBUG)
-        target_link_libraries(${test_target} PRIVATE pacmkr_project_options)
-    endforeach()
-    if(CMAKE_SYSTEM_NAME MATCHES "Linux")
-        target_link_libraries(test_cli PRIVATE ${ALPM_LIBRARY})
-        find_library(ALPM_LIBRARY NAMES alpm REQUIRED)
-        target_link_libraries(test_alpm_integration PRIVATE ${ALPM_LIBRARY} pthread)
-        target_link_libraries(test_cli_integration PRIVATE ${ALPM_LIBRARY} pthread)
-        target_link_libraries(test_deps PRIVATE ${ALPM_LIBRARY})
-    endif()
-
-    add_test(NAME deps COMMAND test_deps)
-    add_test(NAME pkgbuild COMMAND test_pkgbuild)
-    add_test(NAME cli COMMAND test_cli)
-    add_test(NAME optimize COMMAND test_optimize)
-    add_test(NAME alpm_integration COMMAND test_alpm_integration)
-    add_test(NAME source COMMAND test_source)
-    add_test(NAME cli_integration COMMAND test_cli_integration)
-    set_tests_properties(scheduler cli_integration PROPERTIES TIMEOUT 45)
-    add_test(NAME package_policy COMMAND test_package_policy)
-    set_tests_properties(package_policy PROPERTIES TIMEOUT 45)
-    add_test(NAME local_repo COMMAND test_local_repo)
-    add_test(NAME aur_review COMMAND test_aur_review)
+    add_executable(benchmark_search EXCLUDE_FROM_ALL tests/benchmark_search.cpp)
+    target_link_libraries(benchmark_search PRIVATE pacmkr_core)
 endif()
 
 # ─── Install ─────────────────────────────────────────────────────────

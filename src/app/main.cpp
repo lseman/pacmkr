@@ -431,33 +431,6 @@ bool is_aur_query(const std::vector<std::string>& args) {
     return has_aur && has_q;
 }
 
-/// Extract search query from -Ss/-Si or package name from -Qi etc.
-std::string extract_search_query(const std::vector<std::string>& args) {
-    for (size_t i = 0; i < args.size(); ++i) {
-        if (args[i].size() >= 3 && args[i][0] == '-') {
-            char primary = args[i][1];
-            // Sync search: -Ss query, -Si pkg
-            if (primary == 'S') {
-                for (size_t j = 2; j < args[i].size(); ++j) {
-                    if (args[i][j] == 's' || args[i][j] == 'i') {
-                        if (i + 1 < args.size()) return args[i + 1];
-                    }
-                }
-            }
-            // Query info: -Qi pkg, -Ql pkg, -Qo path, etc.
-            if (primary == 'Q') {
-                for (size_t j = 2; j < args[i].size(); ++j) {
-                    char f = args[i][j];
-                    if (f == 'i' || f == 'l' || f == 'o' || f == 's' || f == 'x') {
-                        if (i + 1 < args.size()) return args[i + 1];
-                    }
-                }
-            }
-        }
-    }
-    return {};
-}
-
 /// Print search results pacman-style, colorized on a terminal. Numbered
 /// entries (menus) list the best match last, nearest the prompt.
 void print_search_results(const std::vector<hybrid_search::Result>& results, const std::string& query,
@@ -486,6 +459,63 @@ void print_search_results(const std::vector<hybrid_search::Result>& results, con
         out += terminal::format_search_entry(entry, query, color, width);
     }
     std::cout << out << std::flush;
+}
+
+/// Parse an argument list already split from argv[0].
+cli::Cli parse_args(const std::vector<std::string>& args) {
+    std::vector<std::string> storage{"pacmkr"};
+    storage.insert(storage.end(), args.begin(), args.end());
+    std::vector<char*> arguments;
+    for (auto& argument : storage) arguments.push_back(argument.data());
+    arguments.push_back(nullptr);
+    return cli::parse(static_cast<int>(storage.size()), arguments.data());
+}
+
+/// -Si: print every target in order, asking the AUR once for all targets that
+/// no repository provides. Returns nonzero if any target is unknown.
+int print_sync_info(const std::vector<std::string>& targets, bool json_mode, bool extended) {
+    std::vector<std::optional<alpm::Package>> found;
+    std::vector<std::string> missing;
+    for (const auto& target : targets) {
+        found.push_back(alpm::get_sync_package(target));
+        if (!found.back()) missing.push_back(target);
+    }
+    std::map<std::string, aur::AurPackageInfo> from_aur;
+    if (!missing.empty()) {
+        try {
+            for (auto& info : aur::fetch_batch(missing)) from_aur.emplace(info.name, std::move(info));
+        } catch (const source_error& e) {
+            std::cerr << "warning: " << e.what() << '\n';
+        }
+    }
+    int status = 0;
+    json documents = json::array();
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto& name = targets[i];
+        if (const auto& pkg = found[i]) {
+            if (json_mode)
+                documents.push_back({{"name", name}, {"source", "repository"},
+                                     {"package", json_output::alpm_package_to_json(*pkg)}});
+            else print_pkg_info(*pkg, /*repository=*/true, extended);
+        } else if (const auto entry = from_aur.find(name); entry != from_aur.end()) {
+            const auto& info = entry->second;
+            if (json_mode)
+                documents.push_back({{"name", name}, {"source", "aur"},
+                                     {"package", json_output::aur_package_info_to_json(info)}});
+            else
+                std::cout << "     Name          : " << info.name << "\n"
+                          << "     Description   : " << (info.desc.value_or("N/A")) << "\n"
+                          << "     URL           : " << (info.url.value_or("N/A")) << "\n"
+                          << "     Version       : " << info.version << "\n";
+        } else {
+            std::cerr << "error: package '" << name << "' not found in repos or AUR\n";
+            status = 1;
+        }
+    }
+    // One target stays a single object; several form one valid JSON array.
+    if (json_mode && !documents.empty())
+        std::cout << json_output::serialize(targets.size() == 1 ? documents.front() : documents) << "\n";
+    return status;
 }
 
 /// Run a read-only sync operation via alpm.
@@ -522,12 +552,7 @@ int run_sync_read(const std::vector<std::string>& args) {
         if (do_search) {
             // Use the shared parser: flags between -Ss and its terms must not
             // become the query (e.g. the documented -Ss --json terminal).
-            std::vector<std::string> storage{"pacmkr"};
-            storage.insert(storage.end(), args.begin(), args.end());
-            std::vector<char*> arguments;
-            for (auto& argument : storage) arguments.push_back(argument.data());
-            arguments.push_back(nullptr);
-            const auto parsed = cli::parse(static_cast<int>(storage.size()), arguments.data());
+            const auto parsed = parse_args(args);
             if (parsed.nocolor_flag) terminal::set_color_mode(terminal::ColorMode::Never);
             else if (parsed.color_flag) terminal::set_color_mode(terminal::ColorMode::Always);
             std::string query = parsed.search.value_or("");
@@ -575,41 +600,8 @@ int run_sync_read(const std::vector<std::string>& args) {
         }
 
         if (do_info) {
-            std::string pkgname = extract_search_query(args);
-            if (!pkgname.empty()) {
-                auto pkg = alpm::get_sync_package(pkgname);
-                if (pkg) {
-                    if (json_mode) {
-                        json j;
-                        j["name"] = pkgname;
-                        j["source"] = "repository";
-                        j["package"] = json_output::alpm_package_to_json(*pkg);
-                        std::cout << json_output::serialize(j) << "\n";
-                    } else {
-                        print_pkg_info(*pkg, /*repository=*/true, info_level >= 2);
-                    }
-                } else {
-                    // Try AUR
-                    try {
-                        auto info = aur::fetch(pkgname);
-                        if (json_mode) {
-                            json j;
-                            j["name"] = pkgname;
-                            j["source"] = "aur";
-                            j["package"] = json_output::aur_package_info_to_json(info);
-                            std::cout << json_output::serialize(j) << "\n";
-                        } else {
-                            std::cout << "     Name          : " << info.name << "\n"
-                                      << "     Description   : " << (info.desc.value_or("N/A")) << "\n"
-                                      << "     URL           : " << (info.url.value_or("N/A")) << "\n"
-                                      << "     Version       : " << info.version << "\n";
-                        }
-                    } catch (const source_error&) {
-                        std::cerr << "error: package '" << pkgname << "' not found in repos or AUR\n";
-                        return 1;
-                    }
-                }
-            }
+            if (const auto status = print_sync_info(parse_args(args).packages, json_mode, info_level >= 2))
+                return status;
         }
 
         if (do_list) {
@@ -673,11 +665,7 @@ int run_query_read(const std::vector<std::string>& args,
 
     // Package-file and changelog queries fully replace the local-database read.
     if (do_file || do_changelog) {
-        std::vector<std::string> targets = parsed_targets;
-        if (targets.empty()) {
-            const auto single = extract_search_query(args);
-            if (!single.empty()) targets.push_back(single);
-        }
+        const auto& targets = parsed_targets;
         if (targets.empty()) {
             std::cerr << "error: " << (do_file ? "-Qp" : "-Qc") << " requires a target\n";
             return 1;
@@ -732,34 +720,41 @@ int run_query_read(const std::vector<std::string>& args,
                 }
             }
         }
+        // As in pacman, every target is processed and any failure is reported
+        // through the exit status after the others have been printed.
+        int status = 0;
+        const auto not_installed = [&status](const std::string& name) {
+            std::cerr << "error: package '" << name << "' not found in local database\n";
+            status = 1;
+        };
         if (do_info) {
-            std::string pkgname = extract_search_query(args);
-            if (!pkgname.empty()) {
-                auto pkg = alpm::get_local_package(pkgname);
-                if (pkg) {
+            for (const auto& target : parsed_targets) {
+                if (const auto pkg = alpm::get_local_package(target))
                     print_pkg_info(*pkg, /*repository=*/false, info_level >= 2);
-                } else {
-                    std::cerr << "error: package '" << pkgname << "' not found in local database\n";
-                    return 1;
-                }
+                else not_installed(target);
             }
         }
 
+        // A name set answers existence without building full package records.
+        const auto installed = do_list_files || do_check ? alpm::installed_package_names()
+                                                         : std::set<std::string>{};
         if (do_list_files) {
-            std::string pkgname = extract_search_query(args);
-            if (!pkgname.empty()) {
-                auto files = alpm::list_package_files(pkgname);
-                for (auto& f : files) {
-                    std::cout << (do_quiet ? "" : pkgname + " ") << '/' << f << "\n";
-                }
+            for (const auto& target : parsed_targets) {
+                if (!installed.contains(target)) { not_installed(target); continue; }
+                for (const auto& f : alpm::list_package_files(target))
+                    std::cout << (do_quiet ? "" : target + " ") << '/' << f << "\n";
             }
         }
 
         if (do_owned) {
-            const auto path = extract_search_query(args);
-            if (auto owner = alpm::find_file_owner(path)) std::cout << path << " is owned by " << *owner << "\n";
-            else { std::cerr << "error: no package owns " << path << "\n"; return 1; }
+            if (parsed_targets.empty()) { std::cerr << "error: -Qo requires a file\n"; return 1; }
+            for (const auto& path : parsed_targets) {
+                if (const auto owner = alpm::find_file_owner(path))
+                    std::cout << path << " is owned by " << *owner << "\n";
+                else { std::cerr << "error: no package owns " << path << "\n"; status = 1; }
+            }
         }
+        if (status != 0) return status;
 
         if (do_mirrors) {
             // Foreign means absent from all sync databases. Installation
@@ -803,38 +798,37 @@ int run_query_read(const std::vector<std::string>& args,
             }
         }
 
-        if (do_search) {
-            std::string query = extract_search_query(args);
-            if (!query.empty()) {
-                auto local = alpm::get_local_packages();
-                std::string q_lower = query;
-                std::transform(q_lower.begin(), q_lower.end(), q_lower.begin(), ::tolower);
-
-                for (auto& p : local) {
-                    std::string n_lower = p.name;
-                    std::transform(n_lower.begin(), n_lower.end(), n_lower.begin(), ::tolower);
-                    if (n_lower.find(q_lower) != std::string::npos ||
-                        (p.desc.find(query) != std::string::npos)) {
-                        std::cout << p.name << (do_quiet ? "" : " " + p.version) << "\n";
-                    }
-                }
+        if (do_search && !parsed_targets.empty()) {
+            // Every term must appear in the name or description, ignoring case.
+            const auto lower = [](std::string text) {
+                for (auto& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                return text;
+            };
+            std::vector<std::string> terms;
+            for (const auto& term : parsed_targets) terms.push_back(lower(term));
+            for (const auto& p : alpm::get_local_packages()) {
+                const auto name = lower(p.name), desc = lower(p.desc);
+                if (std::all_of(terms.begin(), terms.end(), [&](const std::string& term) {
+                        return name.find(term) != std::string::npos || desc.find(term) != std::string::npos;
+                    }))
+                    std::cout << p.name << (do_quiet ? "" : " " + p.version) << "\n";
             }
         }
 
         if (do_check) {
-            std::string package = extract_search_query(args);
-            if (package.empty()) {
-                for (const auto& arg : args) if (!arg.empty() && arg.front() != '-') { package = arg; break; }
+            if (parsed_targets.empty()) { std::cerr << "error: -Qk requires a package name\n"; return 1; }
+            for (const auto& package : parsed_targets) {
+                if (!installed.contains(package)) { not_installed(package); continue; }
+                std::size_t missing = 0;
+                const auto files = alpm::list_package_files(package);
+                for (const auto& file : files) {
+                    const auto path = std::filesystem::path{"/"} / file;
+                    if (!std::filesystem::exists(path)) { ++missing; std::cout << "warning: " << path << " is missing\n"; }
+                }
+                std::cout << package << ": " << files.size() << " total files, " << missing << " missing files\n";
+                if (missing) status = 1;
             }
-            if (package.empty()) { std::cerr << "error: -Qk requires a package name\n"; return 1; }
-            size_t missing = 0;
-            const auto files = alpm::list_package_files(package);
-            for (const auto& file : files) {
-                const auto path = std::filesystem::path{"/"} / file;
-                if (!std::filesystem::exists(path)) { ++missing; std::cout << "warning: " << path << " is missing\n"; }
-            }
-            std::cout << package << ": " << files.size() << " total files, " << missing << " missing files\n";
-            if (missing) return 1;
+            if (status != 0) return status;
         }
 
         if (do_tree || do_dependents) {
@@ -1408,6 +1402,14 @@ cli::Cli apply_user_config(cli::Cli cli, const config::UserConfig& cfg) {
 } // anonymous
 
 int main(int argc, char* argv[]) {
+    // Help and version need neither libalpm nor the AUR cache. The parser
+    // prints either one and exits.
+    if (argc == 2) {
+        const std::string_view only = argv[1];
+        if (only == "--help" || only == "-h" || only == "--version" || only == "-V")
+            cli::parse(argc, argv);
+    }
+
     // A bare `pacmkr` is a system upgrade; expand it so every later check,
     // including privilege handling, sees an ordinary -Syu.
     const auto shorthand = operations::classify_shorthand(

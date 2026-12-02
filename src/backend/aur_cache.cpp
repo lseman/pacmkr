@@ -6,7 +6,6 @@
 
 #include <zlib.h>
 #include <map>
-#include <httplib.h>
 #include <json.hpp>
 #include <sstream>
 #include <algorithm>
@@ -24,10 +23,6 @@ namespace pacmkr::aur_cache {
 namespace {
 
 using json = nlohmann::json;
-
-static std::string api_origin() {
-    return aur_rpc::origin();
-}
 
 /// Path to the cache file.
 static std::filesystem::path get_cache_path() {
@@ -52,20 +47,15 @@ struct NameIndex {
 };
 
 static NameIndex fetch_index() {
-    httplib::Client cli(api_origin());
-    cli.set_connection_timeout(std::chrono::seconds(10));
-    cli.set_read_timeout(std::chrono::seconds(60));
-
-    auto res = cli.Get("/packages.gz");
-    if (!res || res->status != 200) {
-        throw source_error("Failed to fetch AUR index (HTTP " +
-                           std::to_string(res ? res->status : 0) + ")");
+    auto res = aur_rpc::download("/packages.gz", std::chrono::seconds(10), std::chrono::seconds(60));
+    if (res.status != 200) {
+        throw source_error("Failed to fetch AUR index (HTTP " + std::to_string(res.status) + ")");
     }
 
     // Decompress gzipped content
     z_stream strm{};
-    strm.avail_in = static_cast<unsigned int>(res->body.size());
-    strm.next_in = reinterpret_cast<Bytef*>(res->body.data());
+    strm.avail_in = static_cast<unsigned int>(res.body.size());
+    strm.next_in = reinterpret_cast<Bytef*>(res.body.data());
 
     // WBIT 31 = auto-detect zlib or gzip format
     if (inflateInit2(&strm, 31 + 16) != Z_OK) {
@@ -203,6 +193,9 @@ static int ver_cmp(const std::string& a, const std::string& b) {
 // build always pulls fresh PKGBUILDs, so this only bounds the staleness of the
 // "is an update available" pre-check.
 static constexpr auto kCheckTtl = std::chrono::hours(3);
+// A term matching too many packages stays that broad far longer than any one
+// package stays current.
+static constexpr auto kBroadTermTtl = std::chrono::hours(24 * 7);
 
 /// Seconds since the Unix epoch.
 static long long now_unix() {
@@ -223,6 +216,7 @@ static std::uint64_t g_names_signature{};
 static bool g_names_loaded{false};
 static std::optional<bm25::Index> g_rank_index;
 static std::map<std::string, long long> g_search_checked;
+static std::map<std::string, long long> g_search_broad; // term -> refused at
 static std::set<std::string> g_search_attempted;
 
 // ─── Helper implementations (defined after global state) ──
@@ -313,6 +307,10 @@ static bool load_from_disk() {
             for (const auto& [term, timestamp] : data["search_checked"].items())
                 if (timestamp.is_number_integer()) g_search_checked[term] = timestamp.get<long long>();
         }
+        if (data.contains("search_broad") && data["search_broad"].is_object()) {
+            for (const auto& [term, timestamp] : data["search_broad"].items())
+                if (timestamp.is_number_integer()) g_search_broad[term] = timestamp.get<long long>();
+        }
         if (data.contains("checked") && data["checked"].is_object()) {
             for (auto& [name, ts] : data["checked"].items()) {
                 if (ts.is_number()) g_checked[name] = ts.get<long long>();
@@ -365,6 +363,7 @@ static void save_to_disk() {
     data["search_index_complete"] = g_search_index_complete;
     if (g_names_signature) data["name_index"] = g_names_signature;
     data["search_checked"] = g_search_checked;
+    data["search_broad"] = g_search_broad;
     data["packages"] = json::object();
     for (auto& [name, pkg] : g_aur_data) {
         data["packages"][name] = pkg;
@@ -453,13 +452,24 @@ static void discover_descriptions(const std::string& query) {
         return a.size() != b.size() ? a.size() > b.size() : a < b;
     });
     terms.erase(std::unique(terms.begin(), terms.end()), terms.end());
+    const auto within = [](const std::map<std::string, long long>& times, const std::string& term,
+                           std::chrono::seconds ttl) {
+        const auto found = times.find(term);
+        if (found == times.end()) return false;
+        const auto age = now_unix() - found->second;
+        return age >= 0 && age < ttl.count();
+    };
+    const auto persist = [] {
+        try { save_to_disk(); }
+        catch (const std::exception& e) {
+            std::cerr << "warning: cannot save AUR search metadata: " << e.what() << '\n';
+        }
+    };
     unsigned int attempts = 0;
     for (const auto& term : terms) {
         if (term.size() < 2 || term.size() > 128) continue;
-        const auto checked = g_search_checked.find(term);
-        if (checked != g_search_checked.end() && now_unix() >= checked->second &&
-            now_unix() - checked->second < std::chrono::duration_cast<std::chrono::seconds>(kCheckTtl).count())
-            return;
+        if (within(g_search_broad, term, kBroadTermTtl)) continue;
+        if (within(g_search_checked, term, kCheckTtl)) return;
         if (!g_search_attempted.insert(term).second) continue;
         try {
             aur_rpc::Options options;
@@ -487,11 +497,14 @@ static void discover_descriptions(const std::string& query) {
             }
             g_rank_index.reset();
             g_search_checked[term] = now_unix();
-            try { save_to_disk(); }
-            catch (const std::exception& e) {
-                std::cerr << "warning: cannot save AUR search metadata: " << e.what() << '\n';
-            }
+            persist();
             return;
+        } catch (const aur_rpc::too_broad_error&) {
+            // Reported once; later searches skip the request entirely.
+            g_search_broad[term] = now_unix();
+            persist();
+            std::cerr << "warning: '" << term << "' is too broad for AUR description search; "
+                      << "using package names and cached descriptions\n";
         } catch (const std::exception& e) {
             std::cerr << "warning: AUR description search unavailable for '" << term
                       << "': " << e.what() << "; using cached results\n";
@@ -517,6 +530,7 @@ void init(bool force_refresh) {
             g_checked.clear();
             for (auto& [name, package] : response.metadata.items()) g_aur_data[name] = std::move(package);
             g_search_checked.clear();
+            g_search_broad.clear();
             g_search_attempted.clear();
             g_search_index_complete = !g_names.empty();
             save_to_disk();
@@ -541,6 +555,7 @@ void shutdown() {
     g_names_loaded = false;
     g_checked.clear();
     g_search_checked.clear();
+    g_search_broad.clear();
     g_search_attempted.clear();
     g_rank_index.reset();
     g_initialized = g_loaded_from_disk = g_attempted_search_index = g_search_index_complete = false;

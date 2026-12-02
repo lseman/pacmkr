@@ -6,6 +6,8 @@
 #include <vector>
 #include <json.hpp>
 
+#include "pacmkr/core/error.h"
+
 namespace pacmkr::aur_rpc {
 
 struct Options {
@@ -30,6 +32,22 @@ struct InfoResult {
 };
 
 std::string origin();
+
+/// The AUR refuses searches matching too many packages. Unlike a transport
+/// failure, repeating such a search is pointless, so callers can remember it.
+class too_broad_error : public source_error {
+public:
+    using source_error::source_error;
+};
+
+/// One unvalidated GET, for endpoints outside the RPC interface. A status of
+/// zero means no response arrived.
+struct Download {
+    int status{};
+    std::string body;
+};
+Download download(const std::string& path, std::chrono::seconds connect_timeout,
+                  std::chrono::seconds read_timeout);
 
 /// Validated RPC response, with bounded retries only for transient failures.
 nlohmann::json get(const std::string& path, const Options& options = {});

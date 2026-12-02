@@ -34,6 +34,9 @@ public:
             if (response && response->status == 200) {
                 try {
                     auto data = nlohmann::json::parse(response->body);
+                    if (data.is_object() && data.value("type", std::string{}) == "error" &&
+                        data.value("error", std::string{}).starts_with("Too many package results"))
+                        throw too_broad_error("AUR search matches too many packages");
                     if (!data.is_object() || data.value("type", std::string{}) == "error" ||
                         !data.contains("results") || !data["results"].is_array())
                         throw source_error("invalid AUR RPC response");
@@ -96,6 +99,16 @@ std::string origin() {
 
 nlohmann::json get(const std::string& path, const Options& options) {
     return Connection(options).get(path);
+}
+
+Download download(const std::string& path, std::chrono::seconds connect_timeout,
+                  std::chrono::seconds read_timeout) {
+    httplib::Client client(origin());
+    client.set_connection_timeout(connect_timeout);
+    client.set_read_timeout(read_timeout);
+    auto response = client.Get(path);
+    if (!response) return {};
+    return {response->status, std::move(response->body)};
 }
 
 InfoResult info(const std::vector<std::string>& names, const Options& options) {

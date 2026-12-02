@@ -22,7 +22,8 @@ test: build
 	ctest --test-dir "$(BUILD_DIR)" --output-on-failure
 
 install: build
-	cmake --install "$(BUILD_DIR)"
+	install -d "$(PREFIX)/bin"
+	ln -sfnT "$(abspath $(BUILD_DIR))/pacmkr" "$(PREFIX)/bin/pacmkr"
 
 install-user:
 	$(MAKE) install PREFIX="$(HOME)/.local"
@@ -34,8 +35,8 @@ help:
 	@echo "pacmkr build targets"
 	@echo "  make              Build CLI tools"
 	@echo "  make test         Build and run tests"
-	@echo "  make install      Install under PREFIX (default: /usr)"
-	@echo "  make install-user Install under ~/.local without root"
+	@echo "  make install      Symlink build executable under PREFIX (default: /usr)"
+	@echo "  make install-user Symlink under ~/.local without root"
 	@echo "  make clean        Remove BUILD_DIR"
 	@echo ""
 	@echo "Options: BUILD_TYPE=Debug PREFIX=/usr BUILD_DIR=build"
