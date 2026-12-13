@@ -124,7 +124,7 @@ std::vector<std::string> package_archives(const fs::path& source, const cli::Cli
     if (!cli.chroot.empty()) return chroot::archives(cli, source);
     const auto path = fs::absolute(source);
     int descriptors[2];
-    if (pipe(descriptors) != 0) throw package_error("cannot create package-list pipe");
+    if (process::pipe_cloexec(descriptors) != 0) throw package_error("cannot create package-list pipe");
     std::optional<process::Child> child_process;
     process::FileDescriptor reader{descriptors[0]}, writer{descriptors[1]};
     std::cout.flush();
@@ -159,14 +159,21 @@ std::vector<std::string> package_archives(const fs::path& source, const cli::Cli
     if (failed || !result || *result != 0)
         throw package_error("makepkg --packagelist failed for " + path.string());
     std::vector<std::string> archives;
-    std::set<std::string> seen;
+    std::set<fs::path> seen;
     std::istringstream lines(output);
     for (std::string line; std::getline(lines, line);) {
         if (line.empty()) continue;
-        const auto archive = (fs::path(line).is_absolute() ? fs::path(line) : path.parent_path() / line).lexically_normal();
-        if (!fs::is_regular_file(archive)) throw package_error("missing built archive: " + archive.string());
-        if (seen.insert(archive.string()).second) archives.push_back(archive.string());
+        if (line.find('\0') != std::string::npos) throw package_error("invalid NUL byte in makepkg --packagelist output");
+        const auto reported = fs::path(line).is_absolute() ? fs::path(line) : path.parent_path() / line;
+        if (!fs::is_regular_file(reported)) throw package_error("missing built archive: " + reported.string());
+        const auto resolved = fs::canonical(reported);
+        auto archive = reported.lexically_normal();
+        // Lexical removal of '..' can select a different file after a symlink.
+        // Return a resolved path in that case so later consumers stay correct.
+        if (std::find(reported.begin(), reported.end(), fs::path{".."}) != reported.end()) archive = resolved;
+        if (seen.insert(resolved).second) archives.push_back(archive.string());
     }
+    if (archives.empty()) throw package_error("makepkg produced no package archives for " + path.string());
     return archives;
 }
 
@@ -290,7 +297,9 @@ int BuildOrchestrator::run_build() {
     if (cli.noprepare)   args.push_back("--noprepare");
     if (cli.nocheck)     args.push_back("--nocheck");
     if (cli.check)       args.push_back("--check");
-    if (cli.force || identity) args.push_back("-f");
+    // Sync plans rebuild selected AUR packages even when an earlier attempt
+    // left archives behind. Only the validated cache above may skip a build.
+    if (cli.force || identity || cli.operation == cli::Cli::Op::Sync) args.push_back("-f");
     if (cli.holdver)     args.push_back("--holdver");
     if (cli.noarchive)   args.push_back("--noarchive");
     if (cli.sign && !cli.nosign) {
@@ -397,7 +406,7 @@ int BuildOrchestrator::execute_makepkg(const std::vector<std::string>& args,
 
     // Create pipe for capturing makepkg output
     int pipefd[2];
-    if (pipe(pipefd) < 0) {
+    if (process::pipe_cloexec(pipefd) < 0) {
         throw package_error("cannot create pipe for makepkg output");
     }
     std::optional<process::Child> child_process;

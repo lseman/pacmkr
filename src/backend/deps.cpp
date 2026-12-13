@@ -84,7 +84,8 @@ void annotate_maintainers(const std::map<std::string, std::string>& current,
 
 // Given the pre-collected foreign set, work out which packages have an AUR
 // update. Uses the on-disk cache when every name was checked recently and the
-// caller did not ask for a refresh; otherwise issues one batch RPC query and records the outcome for next time.
+// caller did not ask for a refresh; otherwise query only uncertain names.
+// Explicit refresh queries every name; successful outcomes are recorded for next time.
 // This function touches no libalpm state, so it is safe to run on a worker
 // thread while a transaction is in progress.
 std::vector<OutOfDatePkg> resolve_out_of_date(
@@ -100,6 +101,11 @@ std::vector<OutOfDatePkg> resolve_out_of_date(
                    : std::string{maintainer::kOrphan};
     };
 
+    const auto version_of = [](const nlohmann::json& obj) -> std::string {
+        const auto version = obj.find("Version");
+        return version != obj.end() && version->is_string() ? version->get<std::string>() : std::string{};
+    };
+
     auto description_of = [](const nlohmann::json& obj) -> std::string {
         return obj.contains("Description") && obj.at("Description").is_string()
                    ? obj.at("Description").get<std::string>() : std::string{};
@@ -108,22 +114,26 @@ std::vector<OutOfDatePkg> resolve_out_of_date(
     // Fast path: every foreign package was checked against the AUR recently, so
     // trust the cache. A name checked recently but absent from the cache is
     // known to not be an AUR package (so, no update) rather than a cache miss.
-    bool all_known = true;
+    std::vector<std::string> pending;
     std::vector<OutOfDatePkg> cached;
     std::map<std::string, std::string> cached_maintainers;
-    for (const auto& name : foreign_names) {
-        if (!aur_cache::checked_recently(name)) all_known = false;
-        const auto entry = aur_cache::get(name);
-        if (!entry) continue;
-        const auto version = entry->value("Version", std::string{});
-        if (version.empty()) continue;
-        cached_maintainers[name] = maintainer_of(*entry);
-        if (compare_versions(version, installed_versions.at(name)) > 0) {
-            cached.push_back({name, installed_versions.at(name), version,
-                              description_of(*entry), maintainer_of(*entry)});
+    if (refresh) {
+        pending = foreign_names;
+    } else {
+        for (const auto& name : foreign_names) {
+            if (!aur_cache::checked_recently(name)) { pending.push_back(name); continue; }
+            const auto entry = aur_cache::get(name);
+            if (!entry) continue; // confirmed recent negative answer
+            const auto version = version_of(*entry);
+            if (version.empty()) { pending.push_back(name); continue; }
+            cached_maintainers[name] = maintainer_of(*entry);
+            if (compare_versions(version, installed_versions.at(name)) > 0) {
+                cached.push_back({name, installed_versions.at(name), version,
+                                  description_of(*entry), maintainer_of(*entry)});
+            }
         }
     }
-    if (all_known && !refresh) {
+    if (pending.empty()) {
         if (!quiet) {
             std::cout << "==> Checked " << foreign_names.size()
                       << " foreign package(s) using cached AUR metadata\n";
@@ -133,14 +143,17 @@ std::vector<OutOfDatePkg> resolve_out_of_date(
     }
 
     if (!quiet) {
-        std::cout << "==> Checking " << foreign_names.size()
-                  << " foreign package(s) against the AUR..." << std::flush;
+        std::cout << "==> Checking " << pending.size() << " foreign package(s) against the AUR";
+        if (pending.size() != foreign_names.size()) std::cout << " (" << foreign_names.size() - pending.size() << " cached)";
+        std::cout << "..." << std::flush;
     }
 
+    std::map<std::string, std::size_t> cached_positions;
+    for (std::size_t i = 0; i < cached.size(); ++i) cached_positions.emplace(cached[i].name, i);
     std::map<std::string, std::string> aur_versions;
     std::map<std::string, std::string> aur_descs;
-    std::map<std::string, std::string> aur_maintainers;
-    const auto response = aur_rpc::info(foreign_names);
+    auto aur_maintainers = std::move(cached_maintainers);
+    const auto response = aur_rpc::info(pending);
     aur_cache::apply_info(response);
     std::set<std::string> failed_names;
     for (const auto& failure : response.failures)
@@ -172,23 +185,26 @@ std::vector<OutOfDatePkg> resolve_out_of_date(
             continue;
         }
 
-        // No fresh answer for this package — use the cached comparison if we have one.
+        // Reuse the completed cached decision without copying JSON or comparing
+        // versions a second time. The cache snapshot owns its strings.
+        if (const auto hit = cached_positions.find(name); hit != cached_positions.end()) {
+            result.push_back(cached[hit->second]);
+            continue;
+        }
+        // Only failed requests need a deferred cached fallback. Forced refresh
+        // never prepares cached candidates on its successful path.
         if (failed_names.contains(name)) {
             if (const auto entry = aur_cache::get(name)) {
-                const auto version = entry->value("Version", std::string{});
+                const auto version = version_of(*entry);
                 if (!version.empty() && compare_versions(version, installed_ver) > 0) {
-                    const std::string desc = entry->value("Description", std::string{});
+                    const std::string desc = description_of(*entry);
                     result.push_back({name, installed_ver, version, desc});
+                    aur_maintainers[name] = maintainer_of(*entry);
                 }
             }
         }
     }
 
-    // Packages that fell back to cached metadata keep their cached maintainer.
-    for (const auto& pkg : result) {
-        if (aur_maintainers.count(pkg.name)) continue;
-        if (const auto entry = aur_cache::get(pkg.name)) aur_maintainers[pkg.name] = maintainer_of(*entry);
-    }
     annotate_maintainers(aur_maintainers, result);
     return result;
 }

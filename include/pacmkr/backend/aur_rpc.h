@@ -16,7 +16,7 @@ struct Options {
     std::size_t names_per_request{150};
     std::size_t max_path_bytes{7000};
     unsigned int attempts{3};
-    std::chrono::milliseconds timeout{15000};
+    std::chrono::milliseconds timeout{15000}; // Positive, at most INT_MAX milliseconds (poll limit).
 };
 
 struct Failure {
@@ -40,14 +40,22 @@ public:
     using source_error::source_error;
 };
 
-/// One unvalidated GET, for endpoints outside the RPC interface. A status of
-/// zero means no response arrived.
+/// One GET for endpoints outside the RPC interface. Body bytes are bounded;
+/// the client applies a connect_timeout + read_timeout request deadline plus
+/// individual socket limits. System DNS resolution can outlast socket limits.
+/// The timeout sum must fit the client's signed-int millisecond poll limit.
+/// Zero status means no complete response.
 struct Download {
     int status{};
     std::string body;
+    std::string error; // Transport diagnostic when status is zero; no response body.
 };
 Download download(const std::string& path, std::chrono::seconds connect_timeout,
-                  std::chrono::seconds read_timeout);
+                  std::chrono::seconds read_timeout, std::size_t max_bytes = 16 * 1024 * 1024);
+
+/// Validate one package record, including consumed optional fields. Throws
+/// source_error for malformed metadata; identity fields beyond Name are optional.
+void validate_metadata(const nlohmann::json& package);
 
 /// Validated RPC response, with bounded retries only for transient failures.
 nlohmann::json get(const std::string& path, const Options& options = {});
@@ -55,6 +63,7 @@ nlohmann::json get(const std::string& path, const Options& options = {});
 /// Deduplicate and split by both encoded URL bytes and package count. Each
 /// worker owns its HTTP connection; workers never mutate caller/cache state.
 /// Results and failures follow request order regardless of completion order.
+/// Invalid request/batch limits throw before starting workers, even for no names.
 InfoResult info(const std::vector<std::string>& names, const Options& options = {});
 
 } // namespace pacmkr::aur_rpc

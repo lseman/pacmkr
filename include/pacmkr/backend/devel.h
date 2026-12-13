@@ -18,11 +18,12 @@ struct GitSource {
 bool is_git_package(const std::string& name);
 
 /// Extract trackable git sources from .SRCINFO text. Sources pinned with
-/// #commit= or using an unsafe URL are skipped.
+/// #commit= or using an unsafe URL or invalid concrete Git ref are skipped.
 std::vector<GitSource> parse_git_sources(const std::string& srcinfo);
 
-/// First object id of `git ls-remote` output, if any.
-std::optional<std::string> parse_ls_remote_head(const std::string& output);
+/// Resolve an exact ref from `git ls-remote` output, preferring the peeled
+/// commit for tags. With no ref filter, return the first valid object id.
+std::optional<std::string> parse_ls_remote_head(const std::string& output, const std::string& ref = {});
 
 struct Revision {
     GitSource source;
@@ -40,6 +41,9 @@ std::set<std::string> tracked_packages();
 
 /// Check upstream against verified installed build revisions. An unknown
 /// revision is due for rebuilding; merely observing upstream never writes state.
+/// Call on the main thread with no active build scheduler or concurrent check.
+/// During Git checks, SIGINT/SIGTERM stops queued work, terminates process
+/// groups and throws cancelled_error after reaping children.
 std::vector<std::string> find_updates(const std::vector<std::string>& candidates);
 
 /// Commit only revisions captured from worktrees of successfully installed

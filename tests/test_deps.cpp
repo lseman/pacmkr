@@ -5,19 +5,17 @@
 #include <map>
 #include <queue>
 #include <algorithm>
+#include <numeric>
+#include <random>
 
 #include <alpm.h>
 #include "pacmkr/backend/dep_graph.h"
+#include "pacmkr/backend/deps.h"
 #include "pacmkr/core/error.h"
 
 namespace {
 
-// deps::compare_versions delegates straight to libalpm; mirror that here so
-// the test exercises the exact routine pacman uses to decide upgrades.
-int compare_versions(const std::string& a, const std::string& b) {
-    const int result = alpm_pkg_vercmp(a.c_str(), b.c_str());
-    return result < 0 ? -1 : (result > 0 ? 1 : 0);
-}
+using pacmkr::deps::compare_versions;
 
 // Topological sort (Kahn's algorithm) — same as deps.cpp
 struct BuildNode {
@@ -141,6 +139,60 @@ void test_parallel_stages_follow_dependencies() {
     assert(schedule.stages[2].packages == std::vector<std::string>{"app"});
 }
 
+void test_deterministic_frontier_order() {
+    // A newly unblocked name can sort before an already-ready root. FIFO and
+    // stage-at-a-time traversal both produce a different public build order.
+    const auto interleaved = pacmkr::dep_graph::schedule(
+        {{"a", {"m", "m", "external"}}, {"b", {}}, {"m", {"b"}}, {"z", {}}});
+    assert((interleaved.order == std::vector<std::string>{"b", "m", "a", "z"}));
+    assert((interleaved.stages.front().packages == std::vector<std::string>{"b", "z"}));
+    std::mt19937 random(94127);
+    for (unsigned sample = 0; sample < 100; ++sample) {
+        std::vector<unsigned> ranks(40);
+        std::iota(ranks.begin(), ranks.end(), 0);
+        std::shuffle(ranks.begin(), ranks.end(), random);
+        std::map<std::string, std::vector<std::string>> graph;
+        for (unsigned i = 0; i < ranks.size(); ++i) {
+            auto& edges = graph["package-" + std::to_string(ranks[i])];
+            for (unsigned j = 0; j < i; ++j) {
+                if (random() % 8 != 0) continue;
+                edges.push_back("package-" + std::to_string(ranks[j]));
+                if (random() % 3 == 0) edges.push_back(edges.back());
+            }
+            if (random() % 3 == 0) edges.push_back("external");
+        }
+        // Independent oracle: repeatedly scan names in map order for the
+        // first whose known dependencies have already been emitted.
+        std::vector<std::string> expected;
+        std::map<std::string, int> levels;
+        while (expected.size() != graph.size()) {
+            bool selected = false;
+            for (const auto& [name, edges] : graph) {
+                if (levels.contains(name)) continue;
+                int level = 0;
+                bool eligible = true;
+                for (const auto& edge : edges) {
+                    if (!graph.contains(edge)) continue;
+                    if (!levels.contains(edge)) { eligible = false; break; }
+                    level = std::max(level, levels.at(edge) + 1);
+                }
+                if (!eligible) continue;
+                expected.push_back(name);
+                levels.emplace(name, level);
+                selected = true;
+                break;
+            }
+            assert(selected);
+        }
+        const auto actual = pacmkr::dep_graph::schedule(graph);
+        assert(actual.order == expected);
+        std::map<int, std::vector<std::string>> stages;
+        for (const auto& name : expected) stages[levels.at(name)].push_back(name);
+        assert(actual.stages.size() == stages.size());
+        for (const auto& stage : actual.stages) assert(stage.packages == stages.at(stage.level));
+    }
+}
+
 int main() {
     std::cout << "Running deps tests...\n";
     test_compare_versions();
@@ -148,6 +200,7 @@ int main() {
     test_topological_sort_diamond();
     test_topological_sort_cycle_fails();
     test_parallel_stages_follow_dependencies();
+    test_deterministic_frontier_order();
     // All external dependencies of every split member must be ready before
     // its shared package base is built and installed. Internal edges vanish.
     const auto grouped = pacmkr::dep_graph::schedule_grouped(

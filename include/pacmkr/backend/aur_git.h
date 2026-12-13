@@ -8,7 +8,8 @@
 namespace pacmkr::aur_git {
 
 /// One command's package checkouts. Each package base is refreshed once;
-/// subsequent requests reuse the reviewed working tree, including split packages.
+/// subsequent requests from the same origin reuse the reviewed working tree,
+/// including split packages. Conflicting origins are rejected.
 class Fetcher {
 public:
     std::filesystem::path checkout(const std::string& base,
@@ -23,6 +24,10 @@ private:
     std::filesystem::path checkout_impl(const std::string& base,
         const std::filesystem::path& destination, const std::string& url,
         const std::filesystem::path& staging);
-    std::map<std::filesystem::path, std::filesystem::path> fetched_;
+    struct Checkout {
+        std::filesystem::path recipe;
+        std::string origin;
+    };
+    std::map<std::filesystem::path, Checkout> fetched_;
 };
 }

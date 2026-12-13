@@ -2,6 +2,7 @@
 
 #include "pacmkr/app/terminal.h"
 #include "pacmkr/core/error.h"
+#include "pacmkr/core/process.h"
 
 #include <cerrno>
 #include <csignal>
@@ -29,8 +30,14 @@ struct CommandResult {
 
 CommandResult git(const std::filesystem::path& repository,
                   const std::vector<std::string>& arguments) {
+    std::vector<std::string> storage{"git", "-C", repository.string()};
+    storage.insert(storage.end(), arguments.begin(), arguments.end());
+    std::vector<char*> argv;
+    argv.reserve(storage.size() + 1);
+    for (auto& value : storage) argv.push_back(value.data());
+    argv.push_back(nullptr);
     int output_pipe[2];
-    if (pipe(output_pipe) != 0) throw source_error("cannot create Git review pipe");
+    if (process::pipe_cloexec(output_pipe) != 0) throw source_error("cannot create Git review pipe");
 
     const pid_t child = fork();
     if (child < 0) {
@@ -40,35 +47,28 @@ CommandResult git(const std::filesystem::path& repository,
     }
     if (child == 0) {
         close(output_pipe[0]);
-        dup2(output_pipe[1], STDOUT_FILENO);
-        dup2(output_pipe[1], STDERR_FILENO);
+        if (dup2(output_pipe[1], STDOUT_FILENO) < 0 || dup2(output_pipe[1], STDERR_FILENO) < 0) _exit(127);
         close(output_pipe[1]);
-
-        std::vector<std::string> storage{"git", "-C", repository.string()};
-        storage.insert(storage.end(), arguments.begin(), arguments.end());
-        std::vector<char*> argv;
-        argv.reserve(storage.size() + 1);
-        for (auto& value : storage) argv.push_back(value.data());
-        argv.push_back(nullptr);
         execvp(argv.front(), argv.data());
         _exit(127);
     }
 
     close(output_pipe[1]);
+    process::Child command{child};
+    process::FileDescriptor reader{output_pipe[0]};
     std::string output;
     char buffer[8192];
+    bool read_failed = false;
     for (;;) {
-        const ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
+        const auto count = process::read_retry(reader.get(), buffer, sizeof(buffer));
         if (count > 0) output.append(buffer, static_cast<size_t>(count));
         else if (count == 0) break;
-        else if (errno != EINTR) break;
+        else { read_failed = true; break; }
     }
-    close(output_pipe[0]);
+    reader.reset();
 
-    int wait_status = 0;
-    while (waitpid(child, &wait_status, 0) < 0 && errno == EINTR) {}
-    const int status = WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : 128;
-    return {status, std::move(output)};
+    const auto status = command.wait().value_or(127);
+    return {read_failed && status == 0 ? 127 : status, std::move(output)};
 }
 
 std::string require_git(const std::filesystem::path& repository,
@@ -195,7 +195,7 @@ std::string colored_patch(const std::string& patch) {
 /// Feed `text` to a pager command. False means it could not show the text.
 bool page(const std::string& text, const char* command) {
     int input[2];
-    if (pipe2(input, O_CLOEXEC) != 0) return false;
+    if (process::pipe_cloexec(input) != 0) return false;
     // As in system(3), terminal signals are the pager's to handle; a pager
     // closed early must not kill pacmkr through SIGPIPE.
     struct IgnoredSignals {

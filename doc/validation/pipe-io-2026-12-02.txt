@@ -1,0 +1,179 @@
+Capture-pipe validation: 2026-12-02
+c++ (GCC) 16.2.1 20261122
+clang version 23.1.5
+
+build-loop
+CXX_FLAGS = -O3 -DNDEBUG -std=c++23 -Wall -Wextra -Wpedantic -Werror
+Build: cmake --build build-loop --parallel 6
+Tests: ctest --test-dir build-loop --output-on-failure --parallel 4
+
+build-loop-sanitize
+CXX_FLAGS = -g -std=c++23 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
+Build: cmake --build build-loop-sanitize --parallel 6
+Tests: ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ctest --test-dir build-loop-sanitize --output-on-failure --parallel 4
+
+Release output:
+Test project /data/dev/pacmkr/build-loop
+      Start 17: devel_cancel
+      Start 24: provider_cli
+      Start 21: package_policy
+      Start 16: devel_build
+ 1/29 Test #16: devel_build ......................   Passed    9.57 sec
+      Start 10: checkpoint
+ 2/29 Test #21: package_policy ...................   Passed   15.12 sec
+      Start 11: chroot
+ 3/29 Test #10: checkpoint .......................   Passed    6.10 sec
+      Start  9: build_pipeline
+ 4/29 Test #11: chroot ...........................   Passed    1.25 sec
+      Start 13: cli_integration
+ 5/29 Test  #9: build_pipeline ...................   Passed    1.27 sec
+      Start  6: aur_rpc
+ 6/29 Test #13: cli_integration ..................   Passed    1.19 sec
+      Start  1: alpm_integration
+ 7/29 Test  #1: alpm_integration .................   Passed    0.22 sec
+      Start  4: aur_git
+ 8/29 Test  #4: aur_git ..........................   Passed    0.07 sec
+      Start  5: aur_review
+ 9/29 Test  #5: aur_review .......................   Passed    0.06 sec
+      Start 26: scheduler
+10/29 Test #26: scheduler ........................   Passed    2.12 sec
+      Start 23: process
+11/29 Test  #6: aur_rpc ..........................   Passed    3.14 sec
+      Start  3: aur_catalog
+12/29 Test #23: process ..........................   Passed    0.05 sec
+      Start  8: bm25
+13/29 Test  #8: bm25 .............................   Passed    0.04 sec
+      Start 27: source
+14/29 Test  #3: aur_catalog ......................   Passed    0.04 sec
+      Start 20: optimize
+15/29 Test #27: source ...........................   Passed    0.01 sec
+      Start 15: devel
+16/29 Test #20: optimize .........................   Passed    0.01 sec
+      Start 28: terminal
+17/29 Test #28: terminal .........................   Passed    0.00 sec
+      Start 14: deps
+18/29 Test #14: deps .............................   Passed    0.01 sec
+      Start 25: resolver
+19/29 Test #25: resolver .........................   Passed    0.03 sec
+      Start 29: local_repo
+20/29 Test #29: local_repo .......................   Passed    0.00 sec
+      Start 19: maintainer_watch
+21/29 Test #19: maintainer_watch .................   Passed    0.00 sec
+      Start 18: hybrid_search
+22/29 Test #18: hybrid_search ....................   Passed    0.00 sec
+      Start  7: aur_search
+23/29 Test  #7: aur_search .......................   Passed    0.01 sec
+      Start 12: cli
+24/29 Test #12: cli ..............................   Passed    0.00 sec
+      Start  2: aur_cache
+25/29 Test  #2: aur_cache ........................   Passed    0.00 sec
+      Start 22: pkgbuild
+26/29 Test #22: pkgbuild .........................   Passed    0.04 sec
+27/29 Test #15: devel ............................   Passed    0.44 sec
+28/29 Test #24: provider_cli .....................   Passed   21.55 sec
+29/29 Test #17: devel_cancel .....................   Passed   23.17 sec
+
+100% tests passed out of 29
+
+Total Test time (real) =  23.17 sec
+
+Full sanitizer output:
+Test project /data/dev/pacmkr/build-loop-sanitize
+      Start 24: provider_cli
+      Start 17: devel_cancel
+      Start 21: package_policy
+      Start 10: checkpoint
+ 1/29 Test #10: checkpoint .......................   Passed   16.48 sec
+      Start 16: devel_build
+ 2/29 Test #21: package_policy ...................   Passed   16.76 sec
+      Start 13: cli_integration
+ 3/29 Test #13: cli_integration ..................   Passed    2.87 sec
+      Start 11: chroot
+ 4/29 Test #11: chroot ...........................   Passed    2.71 sec
+      Start  9: build_pipeline
+ 5/29 Test #17: devel_cancel .....................   Passed   23.16 sec
+      Start  8: bm25
+ 6/29 Test #24: provider_cli .....................   Passed   24.66 sec
+      Start  6: aur_rpc
+ 7/29 Test  #9: build_pipeline ...................   Passed    2.34 sec
+      Start 26: scheduler
+ 8/29 Test  #8: bm25 .............................   Passed    2.39 sec
+      Start  3: aur_catalog
+ 9/29 Test #16: devel_build ......................   Passed    9.36 sec
+      Start  1: alpm_integration
+10/29 Test  #1: alpm_integration .................   Passed    0.26 sec
+      Start  4: aur_git
+11/29 Test  #4: aur_git ..........................   Passed    0.09 sec
+      Start  5: aur_review
+12/29 Test  #3: aur_catalog ......................   Passed    0.66 sec
+      Start 23: process
+13/29 Test  #5: aur_review .......................   Passed    0.10 sec
+      Start 15: devel
+14/29 Test #23: process ..........................   Passed    0.09 sec
+      Start 25: resolver
+15/29 Test #15: devel ............................   Passed    0.40 sec
+      Start 22: pkgbuild
+16/29 Test #22: pkgbuild .........................   Passed    0.06 sec
+      Start 14: deps
+17/29 Test #26: scheduler ........................   Passed    2.13 sec
+      Start 27: source
+18/29 Test #25: resolver .........................   Passed    0.53 sec
+      Start 20: optimize
+19/29 Test #27: source ...........................   Passed    0.03 sec
+      Start 12: cli
+20/29 Test #20: optimize .........................   Passed    0.02 sec
+      Start 28: terminal
+21/29 Test #12: cli ..............................   Passed    0.01 sec
+      Start 19: maintainer_watch
+22/29 Test #28: terminal .........................   Passed    0.01 sec
+      Start 29: local_repo
+23/29 Test #19: maintainer_watch .................   Passed    0.01 sec
+      Start 18: hybrid_search
+24/29 Test #29: local_repo .......................   Passed    0.01 sec
+      Start  7: aur_search
+25/29 Test #18: hybrid_search ....................   Passed    0.01 sec
+      Start  2: aur_cache
+26/29 Test  #2: aur_cache ........................   Passed    0.03 sec
+27/29 Test  #7: aur_search .......................   Passed    0.05 sec
+28/29 Test #14: deps .............................   Passed    0.33 sec
+29/29 Test  #6: aur_rpc ..........................   Passed    3.47 sec
+
+100% tests passed out of 29
+
+Total Test time (real) =  28.13 sec
+
+Expected negative control: receipt
+Replace only provenance package-name capture pipe creation with raw pipe2.
+Result: SIGABRT at the regression assertion (core dumps disabled).
+.PKGINFO: Write error: Bad file descriptor
+bsdtar: Error exit delayed from previous errors
+pacmkr-receipt-stdio-control: tests/test_process.cpp:65: int main(): Assertion `build::provenance::publish(root, {archive.string()})' failed.
+closed-stdio mask 3 failed with status 134
+pacmkr-receipt-stdio-control: tests/test_process.cpp:71: int main(): Assertion `status == 0' failed.
+
+Expected negative control: hash
+Replace stable-input stdin redirection with the borrowed input descriptor; stdin closes on exec in mask 1.
+Result: SIGABRT at the regression assertion (core dumps disabled).
+sha256sum: -: Bad file descriptor
+sha256sum: standard input: Bad file descriptor
+terminate called after throwing an instance of 'pacmkr::package_error'
+  what():  Package assembly error: cannot hash build input: 
+closed-stdio mask 1 failed with status 134
+pacmkr-hash-stdio-control: tests/test_process.cpp:71: int main(): Assertion `status == 0' failed.
+
+Expected negative control: evaluator
+Restore raw pipe creation only in the pkgver evaluator, retaining the safe metadata FD 3 channel.
+Result: SIGABRT at the regression assertion (core dumps disabled).
+PKGBUILD: line 17: printf: write error: Bad file descriptor
+terminate called after throwing an instance of 'pacmkr::pkgbuild_error'
+  what():  PKGBUILD parse error at line 0: pkgver() failed: /tmp/pacmkr-pkgbuild-test-492840/PKGBUILD
+pacmkr-evaluator-stdio-control: tests/test_pkgbuild.cpp:347: void test_file_parser_uses_bash_semantics(): Assertion `waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0' failed.
+
+Validated source hashes:
+d3ea8a8682d43f5156617f7a69a0dd988659682b1bde1e0898b82ce265120fab  include/pacmkr/core/process.h
+ebdac11bd7ff835fb53b6bcd6f118dbe738d801d1dc7c362c1309c0f1b9c82e2  src/build/artifact_cache.cpp
+ed3d0328cc37b45cc09c5c03cf6e1c15ffb319e7af2d3d59474f6b6898ce4fd9  src/build/provenance.cpp
+c2ff569be50c210187f438010ff83b60da7cc13ba419ff6281323424f584e0e4  src/build/pkgbuild.cpp
+021a033b22ef991ba48333273ec413f7b864a03a02b7281c42777296b18fcca8  src/build/scheduler.cpp
+81b6efe25044af0dee4867e9d08bb681249a6d0e33019f3b7aaab0f9d961837c  tests/test_process.cpp
+8500ebcd3f463e722f9658e1806c8b2133da08c8d0aac68ed8fe483ea2ea2a53  tests/test_pkgbuild.cpp

@@ -9,6 +9,7 @@
 #include <thread>
 #include <numeric>
 #include <filesystem>
+#include <unistd.h>
 
 namespace pacmkr::optimize {
 
@@ -166,22 +167,35 @@ std::string OptConfig::summary() const {
 // ─── Tool lookup ─────────────────────────────────────────────────────
 
 std::optional<std::string> find_tool(const std::string& name) {
-    // Use which command
-    std::ostringstream cmd;
-    cmd << "which " << name << " 2>/dev/null";
-    FILE* pipe = popen(cmd.str().c_str(), "r");
-    if (!pipe) return std::nullopt;
+    if (name.empty() || name.find('\0') != std::string::npos) return std::nullopt;
+    auto executable = [](const std::filesystem::path& candidate) -> std::optional<std::string> {
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(candidate, error) ||
+            access(candidate.c_str(), X_OK) != 0) return std::nullopt;
+        return candidate.string();
+    };
+    if (name.find('/') != std::string::npos) return executable(name);
 
-    char buf[256];
-    if (fgets(buf, sizeof(buf), pipe)) {
-        std::string path(buf);
-        auto end = path.find_last_of("\r\n");
-        if (end != std::string::npos) path = path.substr(0, end);
-        pclose(pipe);
-        return path;
+    std::string search_path;
+    if (const auto* value = std::getenv("PATH")) {
+        search_path = value;
+    } else {
+        const auto size = confstr(_CS_PATH, nullptr, 0);
+        if (size == 0) return std::nullopt;
+        search_path.resize(size);
+        if (confstr(_CS_PATH, search_path.data(), size) != size) return std::nullopt;
+        search_path.pop_back(); // confstr includes the terminating NUL.
     }
-
-    pclose(pipe);
+    std::size_t begin = 0;
+    for (;;) {
+        const auto end = search_path.find(':', begin);
+        const auto directory = search_path.substr(begin, end - begin);
+        const auto candidate = (directory.empty() ? std::filesystem::path{"."} :
+                                                   std::filesystem::path{directory}) / name;
+        if (auto result = executable(candidate)) return result;
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
     return std::nullopt;
 }
 

@@ -39,7 +39,7 @@ int run(std::vector<std::string> arguments) {
 }
 void git(const fs::path& directory, std::vector<std::string> args) {
     std::vector<std::string> command{"git", "-C", directory.string(), "-c", "user.name=Test",
-        "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"};
+        "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"};
     command.insert(command.end(), args.begin(), args.end());
     if (const auto status = run(command); status != 0) {
         std::cerr << read(diagnostic);
@@ -163,6 +163,23 @@ int main() {
     options.clean = false;
     assert(build() == 0);
     assert(!devel::has_tracking("fixture-git") && !devel::has_tracking("fixture-helper"));
+    // Real annotated tags advertise a tag object plus a peeled commit. Installed
+    // worktree receipts contain the commit, so unchanged tags must compare equal.
+    git(remote, {"tag", "-a", "release", first, "-m", "release A"});
+    git(remote, {"tag", "light", first});
+    devel::record({{"annotated-git", {{{url, "refs/tags/release"}, first}}},
+                   {"lightweight-git", {{{url, "refs/tags/light"}, first}}}});
+    assert(devel::find_updates({"annotated-git", "lightweight-git"}).empty());
+    const auto tag_state = read(root / "state/pacmkr/devel");
+    git(remote, {"tag", "-fa", "release", first, "-m", "new annotation, same commit"});
+    assert(devel::find_updates({"annotated-git", "lightweight-git"}).empty());
+    git(remote, {"tag", "-fa", "release", second, "-m", "release B"});
+    assert(devel::find_updates({"annotated-git", "lightweight-git"}) == std::vector<std::string>{"annotated-git"});
+    assert(read(root / "state/pacmkr/devel") == tag_state);
+    devel::record({{"annotated-git", {{{url, "refs/tags/release"}, second}}}});
+    assert(devel::find_updates({"annotated-git", "lightweight-git"}).empty());
+    git(remote, {"tag", "-f", "light", second});
+    assert(devel::find_updates({"annotated-git", "lightweight-git"}) == std::vector<std::string>{"lightweight-git"});
     fs::current_path(previous);
     fs::remove_all(root);
     std::cout << "Real makepkg worktree revisions, split outputs and failed installs verified\n";

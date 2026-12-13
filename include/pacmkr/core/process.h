@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cerrno>
+#include <cstddef>
 #include <expected>
 #include <system_error>
 #include <utility>
@@ -10,8 +11,42 @@
 #include <vector>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 namespace pacmkr::process {
+
+/// Retry a blocking read interrupted before receiving data. Preserve EOF and
+/// other failures for the caller to distinguish from a complete response.
+inline ssize_t read_retry(int descriptor, void* buffer, std::size_t size) noexcept {
+    ssize_t count;
+    do { count = ::read(descriptor, buffer, size); } while (count < 0 && errno == EINTR);
+    return count;
+}
+
+/// Create close-on-exec pipe ends above stdin/stdout/stderr. Closed caller
+/// streams stay closed, and later dup2/close sequences cannot alias the ends.
+/// On failure, close both ends, set them to -1 and preserve errno.
+inline int pipe_cloexec(int descriptors[2]) noexcept {
+    descriptors[0] = descriptors[1] = -1;
+    if (::pipe2(descriptors, O_CLOEXEC) != 0) return -1;
+    for (int index = 0; index < 2; ++index) {
+        if (descriptors[index] > STDERR_FILENO) continue;
+        int moved;
+        do { moved = fcntl(descriptors[index], F_DUPFD_CLOEXEC, STDERR_FILENO + 1); }
+        while (moved < 0 && errno == EINTR);
+        if (moved < 0) {
+            const auto error = errno;
+            ::close(descriptors[0]);
+            ::close(descriptors[1]);
+            descriptors[0] = descriptors[1] = -1;
+            errno = error;
+            return -1;
+        }
+        ::close(descriptors[index]);
+        descriptors[index] = moved;
+    }
+    return 0;
+}
 
 /// Move-only owner for a POSIX descriptor.
 class FileDescriptor {
@@ -26,6 +61,7 @@ public:
         return *this;
     }
     int get() const noexcept { return descriptor_; }
+    int release() noexcept { return std::exchange(descriptor_, -1); }
     void reset() noexcept { if (descriptor_ >= 0) ::close(std::exchange(descriptor_, -1)); }
 private:
     int descriptor_;

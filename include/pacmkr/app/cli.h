@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pacmkr/core/search_order.h"
+
 #include <string>
 #include <optional>
 #include <vector>
@@ -171,8 +173,8 @@ struct Cli {
     bool clean_after{false};              // --cleanafter: clean build dir after each package
 
     // ─── Search options ────────────────────────────────────────────
-    enum class SortBy { Votes, Updated, Popular };
-    SortBy sort_by{SortBy::Votes};        // --sortby
+    using SortBy = SearchOrder;
+    SortBy sort_by{SortBy::Relevance};        // --sortby
 
     // ─── Output format ───────────────────────────────────────────
     bool json_output{false};              // --json: machine-readable JSON output

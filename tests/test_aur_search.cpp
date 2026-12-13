@@ -9,6 +9,7 @@
 #include <httplib.h>
 #include <atomic>
 #include <thread>
+#include <unistd.h>
 
 int main() {
     using namespace pacmkr::aur_cache;
@@ -23,7 +24,14 @@ int main() {
     std::atomic<unsigned int> requests{};
     server.Get("/rpc", [&](const httplib::Request& request, httplib::Response& response) {
         ++requests;
-        if (request.get_param_value("type") == "info") { response.status = 503; return; }
+        if (request.get_param_value("type") == "info") {
+            if (request.get_param_value("arg[]") == "partial-description") {
+                response.set_content(R"({"type":"multiinfo","results":[
+                    {"Name":"partial-description","PackageBase":"partial-description","Version":"3","Description":null}
+                ]})", "application/json");
+            } else response.status = 503;
+            return;
+        }
         assert(request.get_param_value("type") == "search");
         assert(request.get_param_value("by") == "name-desc");
         const auto term = request.get_param_value("arg");
@@ -36,6 +44,13 @@ int main() {
         }
         if (term == "malformed") {
             response.set_content(R"({"type":"search","results":[{"Name":12}]})", "application/json");
+            return;
+        }
+        if (term == "poisoned") {
+            response.set_content(R"({"type":"search","results":[
+                {"Name":"fresh-injection","Version":"1","Description":"poisoned fresh"},
+                {"Name":"poisoned-cache","Version":"1","Description":"poisoned overwritten","NumVotes":"many"}
+            ]})", "application/json");
             return;
         }
         const auto matches = term == "galactic" ? nlohmann::json::array({
@@ -105,14 +120,33 @@ int main() {
     assert(requests == count); // discovery survives process/cache reload
     // A refused broad term is remembered instead of asked again, across
     // reloads, and does not block discovery through the other query words.
+    // Status-only persistence must keep the warm index. A deliberately invalid
+    // disk copy would be replaced if either request discarded the warm index.
+    const auto index_path = cache_path().parent_path() / "aur-search.index";
+    std::string persisted_index;
+    {
+        std::ifstream input(index_path, std::ios::binary);
+        persisted_index.assign(std::istreambuf_iterator<char>(input), {});
+    }
+    const std::string sentinel = "invalid index sentinel";
+    std::ofstream(index_path, std::ios::binary) << sentinel;
+    assert(search("empty-response").empty());
     assert(search("everything").empty());
-    assert(requests == count + 1);
+    assert(requests == count + 2);
+    assert(search("galactic catalog").front().name == "delta");
+    assert(requests == count + 2);
+    {
+        std::ifstream input(index_path, std::ios::binary);
+        const std::string retained(std::istreambuf_iterator<char>(input), {});
+        assert(retained == sentinel);
+    }
+    std::ofstream(index_path, std::ios::binary) << persisted_index;
     assert(search("everything").empty());
     shutdown();
     init();
     assert(search("everything").empty());
     assert(search("everything galactic").empty()); // AND ranking still applies
-    assert(requests == count + 1);
+    assert(requests == count + 2);
     // Negative info answers override the complete name catalog, including a
     // persisted index already built from that catalog. A later positive answer
     // makes the package searchable again.
@@ -130,6 +164,50 @@ int main() {
     assert(search("broken").front().name == "offline");
     assert(search("malformed").empty());
     assert(!has("12"));
+    nlohmann::json sorted_packages = nlohmann::json::array();
+    for (unsigned i = 0; i < 12; ++i) {
+        const auto name = "sortfixture-" + std::to_string(i);
+        sorted_packages.push_back({{"Name", name}, {"Version", "1"}, {"Description", "sortfixture"}});
+    }
+    sorted_packages.push_back({{"Name", "winner"}, {"Version", "1"},
+        {"Description", "sortfixture with additional words"}, {"NumVotes", 900},
+        {"Popularity", 12.0}, {"LastModified", 500}});
+    sorted_packages.push_back({{"Name", "flagged"}, {"Version", "1"},
+        {"Description", "sortfixture with additional words"}, {"OutOfDate", 9999}, {"LastModified", -1}});
+    merge_results(sorted_packages);
+    for (const auto order : {SortOrder::Votes, SortOrder::Popular, SortOrder::Updated}) {
+        const auto sorted = search("sortfixture", 1, order);
+        assert(sorted.size() == 1 && sorted.front().name == "winner" && sorted.front().last_modified == 500);
+    }
+    merge_results(nlohmann::json::array({{{"Name", "poisoned-cache"}, {"Version", "1"},
+        {"Description", "poisoned cached"}, {"NumVotes", 3}, {"Depends", {"retained-dependency"}}}}));
+    const auto before_poisoned = requests.load();
+    assert(search("poisoned", 1).front().name == "poisoned-cache");
+    assert(!has("fresh-injection")); // even valid records in a malformed response stay uncommitted
+    assert(get("poisoned-cache")->at("Description") == "poisoned cached");
+    assert(get("poisoned-cache")->at("NumVotes") == 3);
+    assert(get("poisoned-cache")->at("Depends")[0] == "retained-dependency");
+    nlohmann::json after_poisoned;
+    std::ifstream(cache_path()) >> after_poisoned;
+    assert(!after_poisoned["search_checked"].contains("poisoned"));
+    shutdown();
+    init();
+    assert(search("poisoned", 1).front().name == "poisoned-cache");
+    assert(requests == before_poisoned + 2); // rejected searches are not persisted as fresh
+    // A description field alone is not full metadata. Even a recently checked
+    // negative marker cannot suppress hydration after discovering a partial row.
+    pacmkr::aur_rpc::InfoResult partial_absence;
+    partial_absence.checked = {"partial-description"};
+    apply_info(partial_absence);
+    merge_results(nlohmann::json::array({{{"Name", "partial-description"}, {"Description", nullptr}}}));
+    assert(checked_recently("partial-description"));
+    const auto before_partial = requests.load();
+    const auto hydrated = search("partial", 1);
+    assert(hydrated.size() == 1 && hydrated.front().name == "partial-description" && hydrated.front().version == "3");
+    assert(requests == before_partial + 2); // one discovery and one info request
+    const auto after_partial = requests.load();
+    assert(search("partial", 1).front().version == "3");
+    assert(requests == after_partial); // null descriptions are complete when a version is present
     server.stop();
     serving.join();
     assert(search("star catalog").front().name == "delta"); // offline fallback
@@ -148,18 +226,52 @@ int main() {
     assert(search("star catalog").front().name == "delta"); // malformed generation also retains metadata
     shutdown();
     // Cleanup removes only entries older than the threshold, under XDG_CACHE_HOME.
+    const auto outside = temporary / "outside-cache";
+    std::filesystem::create_directories(outside / "old");
+    std::ofstream(outside / "old" / "retain") << "external contents";
+    const auto old_time = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * 40);
+    std::filesystem::last_write_time(outside / "old", old_time);
     for (const auto* kind : {"aur", "logs"}) {
         for (const auto* name : {"old", "recent"})
             std::filesystem::create_directories(cache_path().parent_path() / kind / name);
-        std::filesystem::last_write_time(cache_path().parent_path() / kind / "old",
-            std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * 40));
+        const auto base = cache_path().parent_path() / kind;
+        std::ofstream(base / "old" / "payload") << "owned";
+        std::filesystem::create_symlink(outside / "old" / "retain", base / "old" / "external-file");
+        std::filesystem::create_symlink(outside / "missing", base / "old" / "dangling-file");
+        std::filesystem::create_directory_symlink(outside / "old", base / "external-directory");
+        std::filesystem::create_directory_symlink(outside / "missing", base / "dangling-directory");
+        std::filesystem::last_write_time(base / "old", old_time);
+    }
+    // Failure to delete must not report the candidate's contents as freed.
+    if (geteuid() != 0) {
+        for (const auto* kind : {"aur", "logs"}) {
+            std::filesystem::permissions(cache_path().parent_path() / kind,
+                std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+            std::filesystem::permissions(cache_path().parent_path() / kind / "old",
+                std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+        }
+        const auto denied = cleanup_sources_and_logs(30);
+        assert(denied.sources_removed == 0 && denied.logs_removed == 0 && denied.bytes_freed == 0);
+        for (const auto* kind : {"aur", "logs"}) {
+            std::filesystem::permissions(cache_path().parent_path() / kind, std::filesystem::perms::owner_all);
+            std::filesystem::permissions(cache_path().parent_path() / kind / "old", std::filesystem::perms::owner_all);
+        }
     }
     const auto cleaned = cleanup_sources_and_logs(30);
-    assert(cleaned.sources_removed == 1 && cleaned.logs_removed == 1);
+    assert(cleaned.sources_removed == 1 && cleaned.logs_removed == 1 && cleaned.bytes_freed == 10);
     for (const auto* kind : {"aur", "logs"}) {
-        assert(!std::filesystem::exists(cache_path().parent_path() / kind / "old"));
-        assert(std::filesystem::exists(cache_path().parent_path() / kind / "recent"));
+        const auto base = cache_path().parent_path() / kind;
+        assert(!std::filesystem::exists(base / "old"));
+        assert(std::filesystem::exists(base / "recent"));
+        assert(std::filesystem::is_symlink(base / "external-directory"));
+        assert(std::filesystem::is_symlink(base / "dangling-directory"));
+        // Even a symlink replacing the cleanup root must not expose its target.
+        std::filesystem::remove_all(base);
+        std::filesystem::create_directory_symlink(outside, base);
     }
+    const auto linked_roots = cleanup_sources_and_logs(30);
+    assert(linked_roots.sources_removed == 0 && linked_roots.logs_removed == 0 && linked_roots.bytes_freed == 0);
+    assert(std::filesystem::exists(outside / "old" / "retain"));
     if (previous_origin) setenv("PACMKR_AUR_ORIGIN", previous_origin->c_str(), 1);
     else unsetenv("PACMKR_AUR_ORIGIN");
     if (previous) assert(setenv("XDG_CACHE_HOME", previous->c_str(), 1) == 0);

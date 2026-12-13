@@ -399,6 +399,13 @@ baselined to the current remote head. Legacy observation-only state is treated
 as unknown until a successful build establishes verified provenance. Known
 source URLs are persisted, so subsequent checks need not refetch `.SRCINFO`.
 
+Upstream checks share metadata downloads across split packages and query each
+Git URL/ref once, with at most eight active Git processes. Each check has a
+20-second deadline, followed by at most one second before forced termination.
+During Git checks, Ctrl-C or SIGTERM stops queued work and terminates active
+process groups, including descendants, before returning the interruption status.
+Failed, timed-out and interrupted checks never advance installed revision state.
+
 **Disk space pre-check**: before building, pacmkr verifies that the
 build directory and package destination have at least 2 GB free. Use a custom
 threshold by setting `min_space` in your config file.
@@ -414,6 +421,21 @@ API errors and malformed responses are not retried. Dependency planning aborts
 if any metadata batch fails. Search and update checks retain cached results
 for failed batches without marking those packages freshly checked; successful
 checks and negative answers are persisted together.
+Without an explicit refresh, update checks request only stale, unknown or
+incomplete entries. Recent complete answers and confirmed absences are reused
+without renewing their timestamps. Explicit refresh still checks every foreign
+package.
+RPC retries cover connection/read/write/TLS-handshake failures and HTTP 408,
+429, 500, 502, 503 and 504. Explicit certificate-verification and decoding errors
+fail without repeating the request.
+
+Catalog and `.SRCINFO` downloads use a 16 MiB response-body cap and a total
+deadline in addition to idle socket limits: 70 seconds for the catalog and
+20 seconds for recipe metadata. System DNS resolution can outlast the client's
+socket limits. The decompressed name catalog is independently
+limited to 16 MiB across all compressed members. Incomplete or empty catalogs
+are rejected before replacing existing cached metadata. Catalog parsing limits
+names to 4096 bytes and inventory entries to one million before indexing.
 
 **Reproducible native archives**: pacmkr honors `SOURCE_DATE_EPOCH`, sorts
 archive entries byte-for-byte, normalizes mtimes, records the build environment
@@ -456,6 +478,14 @@ pacmkr --aur --aur-deps --cc=gcc --graphite --lto package-name
 ```
 
 ## Configuration
+
+Search defaults to combined relevance ranking. Use `--sortby votes`,
+`--sortby popular` or `--sortby updated` to order by an AUR metric, or
+`--sortby relevance` to select the default explicitly. Exact package names
+remain first. Explicit metric sorts inspect all available matches before applying
+`--limit`, so they may fetch more metadata. Updated means recipe modification
+time, rather than the out-of-date flag; repository packages have zero for these
+AUR-only metrics.
 
 Create `~/.config/pacmkr/config` to define persistent defaults. See
 [`config.example`](config.example) for the available settings.

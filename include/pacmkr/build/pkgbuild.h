@@ -31,6 +31,7 @@ struct Pkgbuild {
     std::vector<std::string> b2sums, sha384sums, sha224sums, sha1sums;
     std::vector<PackageSection> packages;
     std::vector<std::string> functions;
+    bool functions_evaluated{false}; // Bash supplied the authoritative function list.
 
     /// Parse and evaluate a PKGBUILD file with Bash-compatible semantics.
     /// Callers must perform any required trust review before invoking this.

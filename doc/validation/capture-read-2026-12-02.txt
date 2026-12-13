@@ -1,0 +1,171 @@
+Capture-read validation: 2026-12-02
+c++ (GCC) 16.2.1 20261122
+clang version 23.1.5
+
+Fault injection is confined to the pkgbuild test target, the owning PID, and capture pipes.
+The wait-status fault is injected only after the real wait has reaped its child.
+Production pacmkr has no --wrap linker flags.
+
+Test linker command:
+/usr/bin/c++ -O3 -DNDEBUG -Wl,--wrap=read -Wl,--wrap=waitpid -Wl,--dependency-file=CMakeFiles/test_pkgbuild.dir/link.d CMakeFiles/test_pkgbuild.dir/tests/test_pkgbuild.cpp.o -o test_pkgbuild  libpacmkr_core.a /usr/lib/libssl.so /usr/lib/libcrypto.so /usr/lib/libalpm.so /usr/lib/libz.so -lpthread
+
+Release
+CXX_FLAGS = -O3 -DNDEBUG -std=c++23 -Wall -Wextra -Wpedantic -Werror
+Build: cmake --build build-loop --parallel 6
+Tests: ctest --test-dir build-loop --output-on-failure --parallel 4
+Test project /data/dev/pacmkr/build-loop
+      Start 17: devel_cancel
+      Start 24: provider_cli
+      Start 21: package_policy
+      Start 16: devel_build
+ 1/29 Test #16: devel_build ......................   Passed    9.49 sec
+      Start 10: checkpoint
+ 2/29 Test #21: package_policy ...................   Passed   15.17 sec
+      Start 11: chroot
+ 3/29 Test #10: checkpoint .......................   Passed    6.10 sec
+      Start  9: build_pipeline
+ 4/29 Test #11: chroot ...........................   Passed    1.25 sec
+      Start 13: cli_integration
+ 5/29 Test  #9: build_pipeline ...................   Passed    1.25 sec
+      Start  6: aur_rpc
+ 6/29 Test #13: cli_integration ..................   Passed    1.19 sec
+      Start  1: alpm_integration
+ 7/29 Test  #1: alpm_integration .................   Passed    0.22 sec
+      Start 26: scheduler
+ 8/29 Test #26: scheduler ........................   Passed    2.11 sec
+      Start  4: aur_git
+ 9/29 Test  #6: aur_rpc ..........................   Passed    3.14 sec
+      Start  3: aur_catalog
+10/29 Test  #4: aur_git ..........................   Passed    0.07 sec
+      Start  8: bm25
+11/29 Test  #3: aur_catalog ......................   Passed    0.04 sec
+      Start 15: devel
+12/29 Test  #8: bm25 .............................   Passed    0.04 sec
+      Start 23: process
+13/29 Test #23: process ..........................   Passed    0.05 sec
+      Start 20: optimize
+14/29 Test #20: optimize .........................   Passed    0.01 sec
+      Start 14: deps
+15/29 Test #14: deps .............................   Passed    0.01 sec
+      Start 28: terminal
+16/29 Test #28: terminal .........................   Passed    0.00 sec
+      Start 25: resolver
+17/29 Test #25: resolver .........................   Passed    0.04 sec
+      Start 29: local_repo
+18/29 Test #29: local_repo .......................   Passed    0.00 sec
+      Start 19: maintainer_watch
+19/29 Test #19: maintainer_watch .................   Passed    0.00 sec
+      Start 18: hybrid_search
+20/29 Test #18: hybrid_search ....................   Passed    0.00 sec
+      Start  7: aur_search
+21/29 Test  #7: aur_search .......................   Passed    0.01 sec
+      Start 12: cli
+22/29 Test #12: cli ..............................   Passed    0.00 sec
+      Start  5: aur_review
+23/29 Test  #5: aur_review .......................   Passed    0.06 sec
+      Start 22: pkgbuild
+24/29 Test #22: pkgbuild .........................   Passed    0.05 sec
+      Start  2: aur_cache
+25/29 Test  #2: aur_cache ........................   Passed    0.01 sec
+      Start 27: source
+26/29 Test #27: source ...........................   Passed    0.01 sec
+27/29 Test #15: devel ............................   Passed    0.35 sec
+28/29 Test #24: provider_cli .....................   Passed   21.44 sec
+29/29 Test #17: devel_cancel .....................   Passed   23.17 sec
+
+100% tests passed out of 29
+
+Total Test time (real) =  23.17 sec
+
+ASan/UBSan
+CXX_FLAGS = -g -std=c++23 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
+Build: cmake --build build-loop-sanitize --parallel 6
+Tests: ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ctest --test-dir build-loop-sanitize --output-on-failure --parallel 4
+Test project /data/dev/pacmkr/build-loop-sanitize
+      Start 24: provider_cli
+      Start 17: devel_cancel
+      Start 21: package_policy
+      Start 10: checkpoint
+ 1/29 Test #10: checkpoint .......................   Passed   16.78 sec
+      Start 16: devel_build
+ 2/29 Test #21: package_policy ...................   Passed   16.85 sec
+      Start 13: cli_integration
+ 3/29 Test #13: cli_integration ..................   Passed    2.91 sec
+      Start 11: chroot
+ 4/29 Test #11: chroot ...........................   Passed    2.74 sec
+      Start  9: build_pipeline
+ 5/29 Test #17: devel_cancel .....................   Passed   23.15 sec
+      Start  8: bm25
+ 6/29 Test #24: provider_cli .....................   Passed   24.62 sec
+      Start  6: aur_rpc
+ 7/29 Test  #9: build_pipeline ...................   Passed    2.35 sec
+      Start 26: scheduler
+ 8/29 Test  #8: bm25 .............................   Passed    2.39 sec
+      Start  3: aur_catalog
+ 9/29 Test #16: devel_build ......................   Passed    9.38 sec
+      Start  1: alpm_integration
+10/29 Test  #3: aur_catalog ......................   Passed    0.62 sec
+      Start  4: aur_git
+11/29 Test  #4: aur_git ..........................   Passed    0.10 sec
+      Start 15: devel
+12/29 Test  #1: alpm_integration .................   Passed    0.26 sec
+      Start 25: resolver
+13/29 Test #15: devel ............................   Passed    0.28 sec
+      Start 14: deps
+14/29 Test #14: deps .............................   Passed    0.33 sec
+      Start  5: aur_review
+15/29 Test #25: resolver .........................   Passed    0.54 sec
+      Start 23: process
+16/29 Test  #5: aur_review .......................   Passed    0.10 sec
+      Start 22: pkgbuild
+17/29 Test #26: scheduler ........................   Passed    2.13 sec
+      Start 20: optimize
+18/29 Test #20: optimize .........................   Passed    0.02 sec
+      Start 12: cli
+19/29 Test #12: cli ..............................   Passed    0.01 sec
+      Start 28: terminal
+20/29 Test #28: terminal .........................   Passed    0.01 sec
+      Start  7: aur_search
+21/29 Test #23: process ..........................   Passed    0.10 sec
+      Start 18: hybrid_search
+22/29 Test #18: hybrid_search ....................   Passed    0.02 sec
+      Start 29: local_repo
+23/29 Test #22: pkgbuild .........................   Passed    0.09 sec
+      Start 19: maintainer_watch
+24/29 Test #29: local_repo .......................   Passed    0.01 sec
+      Start 27: source
+25/29 Test  #7: aur_search .......................   Passed    0.06 sec
+      Start  2: aur_cache
+26/29 Test #19: maintainer_watch .................   Passed    0.01 sec
+27/29 Test #27: source ...........................   Passed    0.02 sec
+28/29 Test  #2: aur_cache ........................   Passed    0.03 sec
+29/29 Test  #6: aur_rpc ..........................   Passed    3.43 sec
+
+100% tests passed out of 29
+
+Total Test time (real) =  28.05 sec
+
+Expected negative control: eintr
+Bypass read_retry only for metadata capture.
+Result: SIGABRT (core dumps disabled).
+terminate called after throwing an instance of 'pacmkr::pkgbuild_error'
+  what():  PKGBUILD parse error at line 0: Bash evaluation failed: /tmp/pacmkr-pkgbuild-test-686251/PKGBUILD
+
+Expected negative control: read-error
+Ignore read_failed only for pkgver capture.
+Result: SIGABRT (core dumps disabled).
+pacmkr-capture-read-error-control: tests/test_pkgbuild.cpp:427: void test_file_parser_uses_bash_semantics(): Assertion `rejected && capture_read_fault == CaptureReadFault::None && !capture_wait_fault' failed.
+
+Expected negative control: wait-error
+Treat unavailable metadata child status as zero rather than failure.
+Result: SIGABRT (core dumps disabled).
+pacmkr-capture-wait-error-control: tests/test_pkgbuild.cpp:419: void test_file_parser_uses_bash_semantics(): Assertion `rejected && capture_read_fault == CaptureReadFault::None && !capture_wait_fault' failed.
+
+Validated source hashes:
+6a4fe1f74d976a63dcaf4cbe3ea8f2cd3e9ba61c895bfa82f0fd6f0d1603686d  include/pacmkr/core/process.h
+e1a0ca39b60b608ec563e905b93ea1f038648af47333da8586c079af5a56778f  src/build/pkgbuild.cpp
+a5c09ad3abaf56ec656cc21c0b2205f5b9f9fdcdc702d33553aaaf288ca40007  src/build/source.cpp
+b369a7ed7d5f97944e5659541beb90e575418855e5eb0d1ca7527c7af8a0b480  src/core/package.cpp
+d95e64c00a86f7d47d4dbfdb7a4ff94ad32c9558ad1ef13a3fea8d2bfc26516e  src/backend/aur_review.cpp
+02c345aeea3e2670f1b42fb093a77ced49a1fdde44d17455067905c246c50feb  tests/test_pkgbuild.cpp
+0db13e03b85c09a56eda64417651e0d1bb5bb1da5c3ce373912b70109313c0b3  CMakeLists.txt

@@ -123,6 +123,32 @@ int main() {
     const auto search = nlohmann::json::parse(read_text(base / "search-output"));
     assert(search.at("query") == "needle viewer");
     assert(search.at("results").size() == 1 && search.at("results")[0].at("name") == "needle");
+    // Explicit sorts must reach metric winners outside the two-candidate
+    // relevance window; an out-of-date flag is not a modification date.
+    nlohmann::json sorting = nlohmann::json::object();
+    for (unsigned i = 0; i < 12; ++i) {
+        const auto name = "editor-theme-" + std::to_string(i);
+        sorting[name] = {{"Name", name}, {"Version", "1"}, {"Description", "editor"}};
+    }
+    for (const auto* name : {"z-voted", "z-popular", "z-recent", "z-flagged"})
+        sorting[name] = {{"Name", name}, {"Version", "1"},
+            {"Description", "editor supporting many unrelated features and extensions"}};
+    sorting["z-voted"]["NumVotes"] = 9999;
+    sorting["z-popular"]["Popularity"] = 99.0;
+    sorting["z-recent"]["LastModified"] = 1000;
+    sorting["z-flagged"]["LastModified"] = 1;
+    sorting["z-flagged"]["OutOfDate"] = 9999;
+    std::ofstream(base / "xdg/pacmkr/aur-cache.json") << nlohmann::json{
+        {"packages", sorting}, {"checked", nlohmann::json::object()},
+        {"search_index_complete", true}, {"search_checked", {{"editor", now}}}};
+    for (const auto& [order, winner] : std::vector<std::pair<std::string, std::string>>{
+            {"votes", "z-voted"}, {"popular", "z-popular"}, {"updated", "z-recent"}}) {
+        assert(run(config, base / "xdg", {"-Ss", "--json", "--limit", "1", "--sortby", order, "editor"},
+                   base / "sorted-output") == 0);
+        const auto sorted = nlohmann::json::parse(read_text(base / "sorted-output"));
+        assert(sorted.at("results").size() == 1 && sorted.at("results")[0].at("name") == winner);
+        if (order == "updated") assert(sorted.at("results")[0].at("last_modified") == 1000);
+    }
     assert(run(config, base / "xdg", {"-Qo", "/usr/share/pacmkr-cli-test/owned"}) == 0);
     assert(run(config, base / "xdg", {"-T", "pacmkr-cli-test"}) == 0);
     assert(run(config, base / "xdg", {"-T", "definitely-missing>=1"}) == 127);

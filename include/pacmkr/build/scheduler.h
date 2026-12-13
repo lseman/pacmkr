@@ -9,6 +9,7 @@ namespace pacmkr::build {
 /// are reaped before returning; a failed job prevents new jobs from starting.
 /// The parent multiplexes stdout/stderr as bounded lines tagged with the
 /// directory name and worker PID. Worker output uses plain terminal formatting.
+/// After exit, only a bounded buffered tail is drained before closing output.
 /// Call from the main thread, without another active scheduler. SIGINT/SIGTERM
 /// stop new jobs and are forwarded to each worker's process group; remaining
 /// descendants are killed when the worker exits or after at most one second.

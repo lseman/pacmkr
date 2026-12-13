@@ -564,7 +564,7 @@ int run_sync_read(const std::vector<std::string>& args) {
                 const auto limit = parsed.limit;
 
                 // Unified hybrid search: rank repo and AUR results together by relevance
-                auto results = hybrid_search::search(query, limit);
+                auto results = hybrid_search::search(query, limit, parsed.sort_by);
 
                 // JSON output
                 if (json_mode) {
@@ -582,6 +582,7 @@ int run_sync_read(const std::vector<std::string>& args) {
                         } else {
                             pkg["num_votes"] = r.numvotes;
                             pkg["popularity"] = r.popularity;
+                            pkg["last_modified"] = r.last_modified;
                         }
                         pkg["relevance_score"] = r.relevance_score;
                         j["results"].push_back(pkg);
@@ -1323,7 +1324,7 @@ int run_search_menu(cli::Cli cli) {
         if (!query.empty()) query += ' ';
         query += term;
     }
-    const auto results = hybrid_search::search(query, cli.limit);
+    const auto results = hybrid_search::search(query, cli.limit, cli.sort_by);
     if (results.empty()) {
         std::cerr << "error: no packages match '" << query << "'\n";
         return 1;
@@ -1538,10 +1539,13 @@ int main(int argc, char* argv[]) {
     // authorization prompt is immediate and initialization is not duplicated.
     // Local queries skip it: they need no AUR metadata and no network.
     // Searches load it lazily on their AUR worker, overlapping repository work.
+    // System upgrades select their own stale/forced info requests, so startup
+    // loads disk state without first refreshing every cached package.
     const bool reaches_sync_read = !has_aur_flags(raw_args) && !is_sync_download(raw_args) &&
         !operations::is_sync_upgrade(raw_args) && is_sync_read(raw_args); // mirrors dispatch below
     if ((!is_query_read(raw_args) || has_aur_flags(raw_args)) && !search_menu && !reaches_sync_read)
-        aur_cache::init();
+        aur_cache::init(false, operations::is_sync_upgrade(raw_args)
+            ? aur_cache::InitMode::LoadOnly : aur_cache::InitMode::RefreshStale);
 
     if (raw_args == std::vector<std::string>{"--native-system-upgrade"}) {
         try {

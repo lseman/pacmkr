@@ -17,7 +17,8 @@ namespace fs = std::filesystem;
 
 static fs::path make_archive(const fs::path& base, const fs::path& pkgdir,
                              const std::string& name, const std::string& version,
-                             const std::string& arch = "any") {
+                             const std::string& arch = "any",
+                             const std::string& optional = "") {
     fs::create_directories(pkgdir / "usr/share/pacmkr-test");
     std::ofstream(pkgdir / "usr/share/pacmkr-test" / name) << "native alpm\n";
     std::ofstream info(pkgdir / ".PKGINFO");
@@ -29,6 +30,7 @@ static fs::path make_archive(const fs::path& base, const fs::path& pkgdir,
             "packager = pacmkr tests\n"
             "size = 12\n"
          << "arch = " << arch << "\n";
+    if (!optional.empty()) info << "optdepend = " << optional << "\n";
     info.close();
 
     pacmkr::package::Package archive = pacmkr::package::Package::make(name, version, arch, base);
@@ -177,6 +179,24 @@ int main() {
         assert(pacmkr::alpm::set_install_reason({"pacmkr-alpm-test"}, false) == 0);
         assert(pacmkr::alpm::get_local_package("pacmkr-alpm-test")->reason ==
                pacmkr::alpm::Package::Reason::Dependency);
+        const auto orphan_list_contains = [](const std::string& name) {
+            const auto packages = pacmkr::alpm::get_orphan_packages();
+            return std::ranges::any_of(packages, [&](const auto& package) { return package.name == name; });
+        };
+        assert(pacmkr::alpm::is_orphan("pacmkr-alpm-test"));
+        assert(orphan_list_contains("pacmkr-alpm-test"));
+        const auto optional_user = make_archive(base, base / "optional-user",
+            "pacmkr-optional-user", "1.0-1", "any", "pacmkr-alpm-test: optional feature");
+        assert(pacmkr::alpm::install_files({optional_user.string()}, true) == 0);
+        assert(!pacmkr::alpm::is_orphan("pacmkr-alpm-test"));
+        assert(!orphan_list_contains("pacmkr-alpm-test"));
+        assert(pacmkr::alpm::remove({"pacmkr-optional-user"}, false, false, false, true) == 0);
+        assert(pacmkr::alpm::is_orphan("pacmkr-alpm-test"));
+        assert(orphan_list_contains("pacmkr-alpm-test"));
+        assert(pacmkr::alpm::set_install_reason({"pacmkr-alpm-test"}, true) == 0);
+        assert(!pacmkr::alpm::is_orphan("pacmkr-alpm-test"));
+        assert(!orphan_list_contains("pacmkr-alpm-test"));
+        assert(!pacmkr::alpm::is_orphan("not-installed"));
         assert(pacmkr::alpm::remove({"pacmkr-alpm-test"}, false, false, false, true) == 0);
         assert(!pacmkr::alpm::get_local_package("pacmkr-alpm-test"));
         pacmkr::alpm::shutdown();

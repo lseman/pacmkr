@@ -1,5 +1,6 @@
 #include "pacmkr/build/scheduler.h"
 #include "pacmkr/core/process.h"
+#include "pacmkr/core/cancellation.h"
 #include "pacmkr/app/terminal.h"
 #include <algorithm>
 #include <array>
@@ -20,40 +21,8 @@
 
 namespace pacmkr::build {
 namespace {
-// Only lock-free atomic operations run in the signal handler. A signal may
-// be delivered to a helper thread rather than the scheduling thread.
-std::atomic<int> interrupted{0};
-static_assert(std::atomic<int>::is_always_lock_free);
-void cancel(int signal) { interrupted.store(signal, std::memory_order_relaxed); }
-
-class Cancellation {
-public:
-    Cancellation() {
-        interrupted.store(0, std::memory_order_relaxed);
-        struct sigaction action{};
-        action.sa_handler = cancel;
-        sigemptyset(&action.sa_mask);
-        if (sigaction(SIGINT, &action, &previous_int_) != 0)
-            throw std::system_error(errno, std::generic_category(), "cannot handle build interruption");
-        if (sigaction(SIGTERM, &action, &previous_term_) != 0) {
-            const int error = errno;
-            sigaction(SIGINT, &previous_int_, nullptr);
-            throw std::system_error(error, std::generic_category(), "cannot handle build termination");
-        }
-    }
-    ~Cancellation() {
-        sigaction(SIGINT, &previous_int_, nullptr);
-        sigaction(SIGTERM, &previous_term_, nullptr);
-    }
-    static void reset_child() {
-        struct sigaction action{};
-        action.sa_handler = SIG_DFL;
-        sigemptyset(&action.sa_mask);
-        if (sigaction(SIGINT, &action, nullptr) != 0 || sigaction(SIGTERM, &action, nullptr) != 0) _exit(127);
-    }
-private:
-    struct sigaction previous_int_{}, previous_term_{};
-};
+using Cancellation = process::SignalCancellation;
+constexpr int kOutputChunkSize = 4096;
 
 // A single build may ask makepkg questions on stdin. Give its group the
 // foreground terminal until it finishes, then return it to the caller.
@@ -102,6 +71,7 @@ int run_jobs(const std::vector<std::filesystem::path>& directories, int max_jobs
         process::FileDescriptor output;
         std::filesystem::path directory;
         std::string label, pending;
+        bool reaped{false};
     };
     struct Children {
         std::map<pid_t, Worker> processes;
@@ -109,12 +79,12 @@ int run_jobs(const std::vector<std::filesystem::path>& directories, int max_jobs
             // Exception paths must terminate the whole job, including a
             // compiler or downloader still holding the output pipe open.
             for (auto& [pid, worker] : processes) {
-                kill(-pid, SIGKILL);
+                if (!worker.reaped) kill(-pid, SIGKILL);
                 worker.output.reset();
             }
             for (const auto& [pid, worker] : processes) {
-                (void)worker;
-                while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+                if (!worker.reaped)
+                    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
             }
         }
     } children;
@@ -130,12 +100,13 @@ int run_jobs(const std::vector<std::filesystem::path>& directories, int max_jobs
             worker.pending.erase(0, length + (newline == length ? 1 : 0));
         }
     };
-    const auto drain = [&](Worker& worker) {
+    const auto drain = [&](Worker& worker, std::size_t byte_limit = 16 * kOutputChunkSize, bool whole_tail = false) {
         if (worker.output.get() < 0) return true;
-        std::array<char, 4096> buffer;
+        std::array<char, kOutputChunkSize> buffer;
+        std::size_t consumed = 0;
         // Bound each turn so a noisy package cannot starve other packages.
-        for (int reads = 0; reads < 16; ++reads) {
-            const auto count = read(worker.output.get(), buffer.data(), buffer.size());
+        for (int reads = 0; consumed < byte_limit && (whole_tail || reads < 16); ++reads) {
+            const auto count = read(worker.output.get(), buffer.data(), std::min(buffer.size(), byte_limit - consumed));
             if (count < 0 && errno == EINTR) { --reads; continue; }
             if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
             if (count <= 0) {
@@ -143,6 +114,7 @@ int run_jobs(const std::vector<std::filesystem::path>& directories, int max_jobs
                 emit(worker, true);
                 return count == 0;
             }
+            consumed += static_cast<std::size_t>(count);
             worker.pending.append(buffer.data(), static_cast<std::size_t>(count));
             emit(worker, false);
         }
@@ -153,7 +125,7 @@ int run_jobs(const std::vector<std::filesystem::path>& directories, int max_jobs
     int cancellation_signal = 0;
     auto kill_deadline = std::chrono::steady_clock::time_point::max();
     while (next < directories.size() || !running.empty()) {
-        if (const auto signal = interrupted.load(std::memory_order_relaxed); signal && !cancellation_signal) {
+        if (const auto signal = cancellation.signal(); signal && !cancellation_signal) {
             cancellation_signal = signal;
             failure = 128 + signal;
             kill_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -161,11 +133,11 @@ int run_jobs(const std::vector<std::filesystem::path>& directories, int max_jobs
         }
         if (cancellation_signal && std::chrono::steady_clock::now() >= kill_deadline)
             for (const auto& [pid, worker] : running) { (void)worker; kill(-pid, SIGKILL); }
-        while (!failure && !interrupted.load(std::memory_order_relaxed) &&
+        while (!failure && !cancellation.signal() &&
                next < directories.size() && running.size() < slots) {
             const auto directory = std::filesystem::absolute(directories[next++]);
             int descriptors[2];
-            if (pipe2(descriptors, O_CLOEXEC) != 0) { failure = 1; break; }
+            if (process::pipe_cloexec(descriptors) != 0) { failure = 1; break; }
             process::FileDescriptor reader{descriptors[0]}, writer{descriptors[1]};
             if (fcntl(reader.get(), F_SETFL, O_NONBLOCK) < 0) { failure = 1; break; }
             process::FileDescriptor start{eventfd(0, EFD_CLOEXEC)};
@@ -221,42 +193,51 @@ int run_jobs(const std::vector<std::filesystem::path>& directories, int max_jobs
         }
         int polled;
         do { polled = poll(descriptors.data(), descriptors.size(), 10); }
-        while (polled < 0 && errno == EINTR && !interrupted.load(std::memory_order_relaxed));
+        while (polled < 0 && errno == EINTR && !cancellation.signal());
         if (polled < 0 && errno != EINTR) failure = 1;
         for (auto entry = running.begin(); entry != running.end();) {
             if (!drain(entry->second)) failure = 1;
-            int status{};
-            pid_t waited;
-            do { waited = waitpid(entry->first, &status, WNOHANG | WUNTRACED); } while (waited < 0 && errno == EINTR);
-            if (waited == 0) { ++entry; continue; }
+            siginfo_t observed{};
+            int observation;
+            do { observation = waitid(P_PID, static_cast<id_t>(entry->first), &observed,
+                                      WEXITED | WSTOPPED | WNOHANG | WNOWAIT); }
+            while (observation < 0 && errno == EINTR);
+            if (observation == 0 && observed.si_pid == 0) { ++entry; continue; }
             // Descendants must not outlive their job, even if the group
-            // leader exited first or a recipe left a background process.
-            kill(-entry->first, SIGKILL);
-            if (waited > 0 && WIFSTOPPED(status)) {
-                terminal::output(entry->second.label + "job stopped; use one build job for interactive prompts\n");
+            // leader exited first. Keep its PID reserved until the group is
+            // terminated, so cleanup cannot signal a reused process group.
+            int status{};
+            pid_t waited = -1;
+            if (observation == 0) {
+                kill(-entry->first, SIGKILL);
+                if (observed.si_code == CLD_STOPPED)
+                    terminal::output(entry->second.label + "job stopped; use one build job for interactive prompts\n");
                 do { waited = waitpid(entry->first, &status, 0); } while (waited < 0 && errno == EINTR);
             }
+            entry->second.reaped = waited > 0 || (waited < 0 && errno == ECHILD);
             foreground.restore();
             if (!failure && (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0))
                 failure = waited > 0 && WIFEXITED(status) ? WEXITSTATUS(status) :
                     waited > 0 && WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
-            // A reaped worker can still have more than one turn's output in
-            // its pipe. Drain to EOF/EAGAIN before emitting its final fragment.
-            while (entry->second.output.get() >= 0) {
-                if (!drain(entry->second)) failure = 1;
-                pollfd descriptor{entry->second.output.get(), POLLIN, 0};
-                if (poll(&descriptor, 1, 0) <= 0 || !(descriptor.revents & (POLLIN | POLLHUP))) {
-                    break;
-                }
+            // Preserve output buffered at exit, but do not wait for a detached
+            // writer to stop refilling the pipe. One capacity covers the
+            // buffered tail; the read end closes below, even after short reads.
+            if (entry->second.output.get() >= 0) {
+                const auto capacity = fcntl(entry->second.output.get(), F_GETPIPE_SZ);
+                const auto bytes = capacity > 0 ? static_cast<std::size_t>(capacity) : 1024 * 1024;
+                if (!drain(entry->second, bytes, true)) failure = 1;
             }
             emit(entry->second, true);
-            if (completed) completed(entry->second.directory,
+            const auto directory = entry->second.directory;
+            entry = running.erase(entry);
+            // A throwing completion callback must not leave a reaped PID in
+            // Children, whose destructor terminates outstanding process groups.
+            if (completed) completed(directory,
                 waited > 0 && WIFEXITED(status) ? WEXITSTATUS(status) :
                 waited > 0 && WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
-            entry = running.erase(entry);
         }
     }
-    const auto signal = interrupted.load(std::memory_order_relaxed);
+    const auto signal = cancellation.signal();
     return signal ? 128 + signal : failure;
 }
 }

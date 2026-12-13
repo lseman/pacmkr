@@ -63,7 +63,7 @@ _pacmkr() {
         '--nodevel[Skip -git/-svn packages in upgrades]'
         '--cleanup[Remove old AUR sources and build logs]'
         '--cleanup-age[Age threshold in days]:days:'
-        '--sortby[Search sort key]:key:(votes popular updated)'
+        '--sortby[Search sort key]:key:(relevance votes popular updated)'
         '--pgpfetch[Auto-fetch missing PGP keys]'
         '--keepsrc[Preserve sources after build]'
         '--cleanafter[Clean build dir after each package]'

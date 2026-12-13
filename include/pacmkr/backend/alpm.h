@@ -187,7 +187,7 @@ struct PendingUpgradeCheck {
 /// etc.) — callers should fall back to requiring root in that case.
 PendingUpgradeCheck check_pending_repo_upgrades(bool refresh);
 
-/// Check if a package is an orphan (installed as dependency but no longer needed).
+/// Check if installed as a dependency and neither required nor optionally required.
 bool is_orphan(const std::string& name);
 
 /// Get all orphan packages: installed as dependencies and neither required nor

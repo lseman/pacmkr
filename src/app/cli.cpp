@@ -514,11 +514,11 @@ Cli parse(int argc, char* argv[]) {
                     if (lf == "packagefile") cli.packagefile = value;
                     else if (lf == "checkpoint" || lf == "resume") {
                         if (value.empty()) throw opt_error("--" + lf + " requires a file path");
-                        (lf == "checkpoint" ? cli.checkpoint : cli.resume) = std::filesystem::absolute(value).lexically_normal();
+                        (lf == "checkpoint" ? cli.checkpoint : cli.resume) = std::filesystem::absolute(value);
                     }
                     else if (lf == "chroot" || lf == "chroot-package") {
                         if (value.empty()) throw opt_error("--" + lf + " requires a path");
-                        const auto path = std::filesystem::absolute(value).lexically_normal();
+                        const auto path = std::filesystem::absolute(value);
                         if (lf == "chroot") cli.chroot = path;
                         else cli.chroot_packages.push_back(path.string());
                     }
@@ -584,11 +584,13 @@ Cli parse(int argc, char* argv[]) {
                     }
                     else if (lf == "sortby") {
                         auto sv = value;
-                        std::transform(sv.begin(), sv.end(), sv.begin(), ::tolower);
-                        if (sv == "votes") cli.sort_by = Cli::SortBy::Votes;
+                        std::transform(sv.begin(), sv.end(), sv.begin(),
+                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        if (sv == "relevance") cli.sort_by = Cli::SortBy::Relevance;
+                        else if (sv == "votes") cli.sort_by = Cli::SortBy::Votes;
                         else if (sv == "updated" || sv == "date") cli.sort_by = Cli::SortBy::Updated;
                         else if (sv == "popular") cli.sort_by = Cli::SortBy::Popular;
-                        else cli.sort_by = Cli::SortBy::Votes;
+                        else throw opt_error("Invalid search sort: " + value);
                     }
                     else if (lf == "cleanup-age") {
                         try { cli.cleanup_age_days = static_cast<unsigned int>(std::stoul(value)); } catch (...) {}

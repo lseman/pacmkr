@@ -1,6 +1,7 @@
 #include "pacmkr/build/source.h"
 #include "pacmkr/build/pkgbuild.h"
 #include "pacmkr/core/error.h"
+#include "pacmkr/core/process.h"
 #include "pacmkr/app/terminal.h"
 
 #include <fstream>
@@ -71,32 +72,40 @@ std::string get_filename(const std::string& source) {
 
 int run_process(const std::vector<std::string>& args, std::string* output = nullptr) {
     if (args.empty()) return 127;
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
+    argv.push_back(nullptr);
     int descriptors[2]{-1, -1};
-    if (output && pipe(descriptors) < 0) return 127;
+    if (output && process::pipe_cloexec(descriptors) < 0) return 127;
     const pid_t child = fork();
-    if (child < 0) return 127;
+    if (child < 0) {
+        if (output) { close(descriptors[0]); close(descriptors[1]); }
+        return 127;
+    }
     if (child == 0) {
         if (output) {
             close(descriptors[0]);
-            dup2(descriptors[1], STDOUT_FILENO);
+            if (dup2(descriptors[1], STDOUT_FILENO) < 0) _exit(127);
             close(descriptors[1]);
         }
-        std::vector<char*> argv;
-        for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
-        argv.push_back(nullptr);
         execvp(argv[0], argv.data());
         _exit(127);
     }
+    process::Child command{child};
+    bool read_failed = false;
     if (output) {
         close(descriptors[1]);
+        process::FileDescriptor reader{descriptors[0]};
         std::array<char, 4096> buffer{};
-        for (ssize_t count; (count = read(descriptors[0], buffer.data(), buffer.size())) > 0;)
+        for (;;) {
+            const auto count = process::read_retry(reader.get(), buffer.data(), buffer.size());
+            if (count <= 0) { read_failed = count < 0; break; }
             output->append(buffer.data(), static_cast<size_t>(count));
-        close(descriptors[0]);
+        }
     }
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+    const auto status = command.wait().value_or(127);
+    return read_failed && status == 0 ? 127 : status;
 }
 
 /// Last Content-Length in a (possibly redirected) HTTP header dump; 0 if absent.
@@ -125,8 +134,8 @@ unsigned long long content_length_from_headers(const std::string& headers) {
 bool download_with_progress(const std::string& url, const std::filesystem::path& destination,
                             const std::string& label) {
     std::string headers;
-    run_process({"curl", "--silent", "--head", "--location", "--max-time", "10", "--url", url}, &headers);
-    const auto total = content_length_from_headers(headers);
+    const auto header_status = run_process({"curl", "--silent", "--head", "--location", "--max-time", "10", "--url", url}, &headers);
+    const auto total = header_status == 0 ? content_length_from_headers(headers) : 0;
 
     auto part = destination;
     part += ".part";

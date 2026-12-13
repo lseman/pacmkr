@@ -7,17 +7,41 @@
 #include <httplib.h>
 #include <alpm.h>
 #include <atomic>
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <thread>
 #include <mutex>
+#include <set>
 #include <sys/wait.h>
+#include <sys/resource.h>
+#include <csignal>
 #include <unistd.h>
 
 namespace {
+struct FileSizeLimit {
+    rlimit previous{};
+    struct sigaction previous_signal{};
+    explicit FileSizeLimit(rlim_t bytes) {
+        assert(getrlimit(RLIMIT_FSIZE, &previous) == 0 && previous.rlim_max >= bytes);
+        struct sigaction ignore{};
+        ignore.sa_handler = SIG_IGN;
+        sigemptyset(&ignore.sa_mask);
+        assert(sigaction(SIGXFSZ, &ignore, &previous_signal) == 0);
+        auto limited = previous;
+        limited.rlim_cur = bytes;
+        assert(setrlimit(RLIMIT_FSIZE, &limited) == 0);
+    }
+    ~FileSizeLimit() {
+        assert(setrlimit(RLIMIT_FSIZE, &previous) == 0);
+        assert(sigaction(SIGXFSZ, &previous_signal, nullptr) == 0);
+    }
+};
 std::vector<pacmkr::alpm::Package> foreign;
+std::atomic<unsigned> version_comparisons{};
 std::map<std::string, std::string> local, official;
 
 void test_native_provides(const std::filesystem::path& base) {
@@ -79,7 +103,10 @@ std::optional<std::string> sync_satisfier(const std::string& value) {
 std::optional<Package> get_sync_package(const std::string&) { return {}; }
 std::vector<Package> search_sync(const std::string&) { return {}; }
 std::vector<Package> get_foreign_packages() { return foreign; }
-int vercmp(const std::string& a, const std::string& b) { return alpm_pkg_vercmp(a.c_str(), b.c_str()); }
+int vercmp(const std::string& a, const std::string& b) {
+    ++version_comparisons;
+    return alpm_pkg_vercmp(a.c_str(), b.c_str());
+}
 }
 
 int main() {
@@ -98,6 +125,7 @@ int main() {
     httplib::Server server;
     std::atomic<bool> fail_all{}, fail_child{}, fail_last{}, fail_search{};
     std::atomic<unsigned int> info_requests{}, provider_requests{};
+    std::vector<std::vector<std::string>> info_batches;
     server.Get("/rpc", [&](const httplib::Request& request, httplib::Response& response) {
         std::scoped_lock lock(fixture_mutex);
         if (request.get_param_value("type") == "search") {
@@ -113,8 +141,13 @@ int main() {
         ++info_requests;
         const auto first = request.get_param_value("arg[]");
         bool contains_last = false;
-        for (std::size_t i = 0; i < request.get_param_value_count("arg[]"); ++i)
-            if (request.get_param_value("arg[]", i) == "pkg150") contains_last = true;
+        std::vector<std::string> requested;
+        for (std::size_t i = 0; i < request.get_param_value_count("arg[]"); ++i) {
+            const auto name = request.get_param_value("arg[]", i);
+            requested.push_back(name);
+            if (name == "pkg150") contains_last = true;
+        }
+        info_batches.push_back(std::move(requested));
         if (fail_all || (fail_child && first == "child") || (fail_last && contains_last)) {
             response.status = 400; // Permanent HTTP failure must fail without retries.
             return;
@@ -275,10 +308,34 @@ int main() {
     assert(literal_root.targets.at("virtual") == "virtual");
     assert(literal_root.providers.at("virtual>=3") == "alternative");
     assert(literal_root.nodes.size() == 3);
+    const auto before_constrained_roots = provider_requests.load();
+    const auto constrained_roots = deps::resolve({"virtual=1", "app>=1", "virtual=1", "alternative>=1"});
+    assert(constrained_roots.targets.at("virtual=1") == "virtual");
+    assert(constrained_roots.targets.at("app>=1") == "app");
+    assert(constrained_roots.targets.at("alternative>=1") == "alternative");
+    assert(constrained_roots.providers.at("virtual>=3") == "alternative");
+    assert(constrained_roots.nodes.size() == 3 && constrained_roots.build_order.size() == 3);
+    assert(constrained_roots.nodes.at("app").aur_deps == std::vector<std::string>{"alternative"});
+    assert(provider_requests == before_constrained_roots); // requested provider already suffices
+    // The capability index includes hydrated transitive packages, but only
+    // requested roots receive root-provider preference. Repeated provisions
+    // must not duplicate a candidate or create an ambiguity.
+    auto repeated_modern = modern;
+    repeated_modern["Provides"].push_back("virtual=2.5");
+    scenario({package("app", "1", {"helper", "virtual>=2"}),
+              package("helper", "1", {"alternative"}), repeated_modern, alternative});
+    const auto before_indexed_roots = provider_requests.load();
+    const auto indexed_roots = deps::resolve({"app", "modern"});
+    assert(indexed_roots.nodes.size() == 4 && indexed_roots.nodes.contains("alternative"));
+    assert(indexed_roots.providers.at("virtual") == "modern");
+    assert((indexed_roots.nodes.at("app").aur_deps == std::vector<std::string>{"helper", "modern"}));
+    assert(provider_requests == before_indexed_roots);
 
     // A late version requirement replaces an exact-name candidate. Its
     // abandoned dependency subtree must not remain in the final build plan.
-    scenario({package("app", "1", {"aux>=1", "level1"}), package("level1", "1", {"level2"}),
+    auto replacing_app = package("app", "1", {"aux>=1", "level1"});
+    replacing_app["Conflicts"] = {"legacy"}; // Hydrated but abandoned metadata is not a selected conflict.
+    scenario({replacing_app, package("level1", "1", {"level2"}),
               package("level2", "1", {"aux>=2"}), package("aux", "1", {"legacy"}),
               package("aux-new", "2", {"fresh"}, {"aux=2"}), package("legacy"), package("fresh")},
              {{"aux", {"aux-new"}}});
@@ -297,6 +354,8 @@ int main() {
     const auto split = deps::resolve({"app"});
     assert(split.nodes.size() == 4 && split.parallel_groups.size() == 3);
     assert(split.build_order.front() == "external" && split.build_order.back() == "app");
+    assert((split.build_order == std::vector<std::string>{"external", "member-a", "member-b", "app"}));
+    assert((split.parallel_groups[1].packages == std::vector<std::string>{"member-a", "member-b"}));
     assert(split.providers.at("virtual") == "member-b");
     const auto root_provider = deps::resolve({"virtual>=2"});
     assert(root_provider.targets.at("virtual>=2") == "member-b");
@@ -313,6 +372,19 @@ int main() {
     assert(deps::resolve({"app"}, true, false).nodes.size() == 2);
     assert(deps::resolve({"app"}, false, false, true).nodes.contains("addon"));
     fails_with([&] { (void)deps::resolve({"app"}); }, "checks>=2");
+    auto duplicate_native = package("a", "1", {"shared", "native>=2"});
+    duplicate_native["MakeDepends"] = {"shared"};
+    duplicate_native["CheckDepends"] = {"native>=2"};
+    scenario({duplicate_native, package("b", "1", {"native>=2", "shared"})});
+    local["shared"] = "installed-shared";
+    official["native>=2"] = "repository-native";
+    const auto summarized = deps::resolve({"b", "a"});
+    assert(summarized.nodes.at("a").non_aur_deps.size() == 4 && summarized.nodes.at("b").non_aur_deps.size() == 2);
+    assert(summarized.satisfied_deps.size() == 2);
+    assert(summarized.satisfied_deps[0].name == "shared" && summarized.satisfied_deps[0].kind == deps::DepKind::Runtime &&
+           summarized.satisfied_deps[0].source == deps::DepSource::Installed);
+    assert(summarized.satisfied_deps[1].name == "native>=2" && summarized.satisfied_deps[1].kind == deps::DepKind::Runtime &&
+           summarized.satisfied_deps[1].source == deps::DepSource::Official);
 
     auto conflicting = package("first", "1", {}, {"one=2"});
     conflicting["Conflicts"] = {"two>=2"};
@@ -320,6 +392,24 @@ int main() {
               package("second", "1", {}, {"two=2"})},
              {{"one", {"first"}}, {"two", {"second"}}});
     fails_with([&] { (void)deps::resolve({"app"}); }, "choose compatible providers");
+
+    auto guard = package("guard", "1");
+    guard["Conflicts"] = {"capability>=1"};
+    scenario({guard, package("unversioned", "900", {}, {"capability"})});
+    assert(deps::resolve({"guard", "unversioned"}).nodes.size() == 2);
+    guard["Conflicts"] = {"capability"};
+    scenario({guard, package("unversioned", "900", {}, {"capability"})});
+    fails_with([&] { (void)deps::resolve({"guard", "unversioned"}); }, "selected packages 'guard' and 'unversioned' conflict");
+    guard["Conflicts"] = {"capability>=3"};
+    scenario({guard, package("versioned", "900", {}, {"capability=2"})});
+    assert(deps::resolve({"guard", "versioned"}).nodes.size() == 2);
+    guard["Provides"] = {"capability=2"};
+    guard["Conflicts"] = {"capability"};
+    scenario({guard});
+    assert(deps::resolve({"guard"}).nodes.size() == 1); // A package does not conflict with itself.
+    guard["Conflicts"] = {"capability>="};
+    scenario({guard});
+    fails_with([&] { (void)deps::resolve({"guard"}); }, "invalid dependency expression");
 
     // Installed/repository satisfiers retain the full constraint, but a
     // planned replacement cannot borrow the installed package's old provides.
@@ -352,6 +442,8 @@ int main() {
     scenario({app, package("bad-provider", "2", {}, {"virtual>=2"})},
              {{"virtual", {"bad-provider"}}});
     fails_with([&] { (void)deps::resolve({"app"}); }, "invalid provides");
+    scenario({package("bad-literal", "1", {}, {"unused-virtual>=2"})});
+    fails_with([&] { (void)deps::resolve({"bad-literal"}); }, "invalid provides");
     for (const auto* expression : {"", "virtual>=", "virtual==2", "virtual>=2<3", "../escape"}) {
         fails_with([&] { (void)deps::satisfies({}, expression); }, "invalid dependency");
     }
@@ -379,6 +471,12 @@ int main() {
         {"checked", {{"pkg0", 1}, {"pkg150", 1}, {"missing", 1}}}, {"search_index_complete", true}};
     // A failure for the whole refresh leaves all checks stale.
     fail_all = true;
+    const auto before_load_only = info_requests.load();
+    aur_cache::init(false, aur_cache::InitMode::LoadOnly);
+    assert(info_requests == before_load_only);
+    assert(aur_cache::get("pkg150")->at("Version") == "9-1");
+    assert(!aur_cache::checked_recently("pkg150"));
+    aur_cache::shutdown();
     aur_cache::init();
     assert(!aur_cache::checked_recently("pkg0") && !aur_cache::checked_recently("pkg150"));
     assert(aur_cache::get("pkg150")->at("Version") == "9-1");
@@ -392,7 +490,10 @@ int main() {
     aur_cache::init();
     assert(!aur_cache::get("missing") && aur_cache::checked_recently("missing"));
 
-    // Mixed upgrade checks keep only failed packages' stale metadata.
+    // Mixed upgrade checks keep only failed packages' stale metadata. AUR
+    // descriptions may be null even when version/maintainer metadata is valid.
+    packages["pkg150"]["Description"] = nullptr;
+    packages["pkg150"]["Maintainer"] = "cached-maintainer";
     aur_cache::shutdown();
     std::ofstream(aur_cache::cache_path()) << json{{"packages", packages}, {"checked", json::object()}};
     aur_cache::init();
@@ -405,17 +506,164 @@ int main() {
     fail_last = true;
     const auto updates = deps::detect_out_of_date();
     assert(updates.size() == 151); // 150 fresh + one cached fallback.
+    const auto fallback = std::find_if(updates.begin(), updates.end(), [](const auto& update) { return update.name == "pkg150"; });
+    assert(fallback != updates.end() && fallback->aur_version == "9-1" && fallback->desc.empty());
+    assert(fallback->maintainer == "cached-maintainer");
     assert(aur_cache::checked_recently("pkg0") && !aur_cache::checked_recently("pkg150"));
     assert(aur_cache::get("pkg150")->at("Version") == "9-1");
 
-    // Recently checked answers are trusted unless a refresh was requested.
+    // One uncertain package among fresh positive/negative answers must query
+    // only that package, retain all update results, and preserve reused ages.
+    json mixed_cache;
+    std::ifstream(aur_cache::cache_path()) >> mixed_cache;
+    const auto reused_stamp = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() - 60;
+    mixed_cache["checked"]["pkg0"] = reused_stamp;
+    mixed_cache["checked"]["missing"] = reused_stamp;
+    mixed_cache["packages"].erase("missing");
+    aur_cache::shutdown();
+    std::ofstream(aur_cache::cache_path()) << mixed_cache;
+    aur_cache::init();
+    alpm::Package absent;
+    absent.name = "missing";
+    absent.version = "1-1";
+    foreign.push_back(absent);
+    const auto snapshot = [](const std::vector<deps::OutOfDatePkg>& changes) {
+        json result = json::array();
+        std::set<std::string> unique;
+        for (const auto& change : changes) {
+            assert(unique.insert(change.name).second);
+            result.push_back({change.name, change.installed_version, change.aur_version, change.desc, change.maintainer,
+                              change.previous_maintainer ? json(*change.previous_maintainer) : json(nullptr)});
+        }
+        return result;
+    };
+    const auto clear_batches = [&] { std::scoped_lock lock(fixture_mutex); info_batches.clear(); };
+    const auto only_requested = [&](const std::string& name) {
+        std::scoped_lock lock(fixture_mutex);
+        assert((info_batches == std::vector<std::vector<std::string>>{{name}}));
+    };
+    const auto assert_reused_ages = [&] {
+        json persisted;
+        std::ifstream(aur_cache::cache_path()) >> persisted;
+        assert(persisted["checked"]["pkg0"] == reused_stamp);
+        assert(persisted["checked"]["missing"] == reused_stamp);
+    };
+    clear_batches();
+    const auto before_failed_repair = info_requests.load();
+    version_comparisons = 0;
+    const auto retained = deps::detect_out_of_date(); // pkg150 still fails
+    assert(version_comparisons == 151);
+    assert(retained.size() == 151 && info_requests == before_failed_repair + 1);
+    assert(snapshot(retained) == snapshot(updates));
+    only_requested("pkg150");
+    assert(!aur_cache::checked_recently("pkg150"));
+    assert(aur_cache::get("pkg150")->at("Version") == "9-1");
+    assert_reused_ages();
     fail_last = false;
-    (void)deps::detect_out_of_date(); // Mark every package as checked.
+    clear_batches();
+    const auto before_repair = info_requests.load();
+    version_comparisons = 0;
+    const auto repaired = deps::detect_out_of_date();
+    assert(version_comparisons == 151);
+    assert(repaired.size() == 151 && info_requests == before_repair + 1);
+    only_requested("pkg150");
+    assert_reused_ages();
+    assert(aur_cache::checked_recently("missing") && !aur_cache::get("missing"));
+
+    // Forced refresh can skip the cache prepass and still recover identical
+    // output from a failed batch, including its maintainer-change annotations.
+    fail_last = true;
+    clear_batches();
+    const auto before_forced_failure = info_requests.load();
+    version_comparisons = 0;
+    const auto forced_failure = deps::detect_out_of_date_async(true).get();
+    assert(version_comparisons == 151 && info_requests == before_forced_failure + 2);
+    assert(snapshot(forced_failure) == snapshot(repaired));
+    fail_last = false;
+
+    // Recently checked answers are trusted unless a refresh was requested.
     const auto checked = info_requests.load();
-    (void)deps::detect_out_of_date_async().get();
+    version_comparisons = 0;
+    const auto cached_updates = deps::detect_out_of_date_async().get();
+    assert(version_comparisons == 151);
+    assert(snapshot(cached_updates) == snapshot(repaired));
     assert(info_requests == checked);
-    (void)deps::detect_out_of_date_async(true).get();
-    assert(info_requests > checked);
+    clear_batches();
+    version_comparisons = 0;
+    const auto forced_updates = deps::detect_out_of_date_async(true).get();
+    assert(version_comparisons == 151);
+    assert(snapshot(forced_updates) == snapshot(repaired));
+    assert(info_requests == checked + 2);
+    {
+        std::scoped_lock lock(fixture_mutex);
+        std::vector<std::string> queried;
+        for (const auto& batch : info_batches) queried.insert(queried.end(), batch.begin(), batch.end());
+        auto expected = names;
+        expected.push_back("missing");
+        std::sort(queried.begin(), queried.end());
+        std::sort(expected.begin(), expected.end());
+        assert(queried == expected);
+    }
+    // A partial in-memory record cannot turn a recent positive check into
+    // proof of no update; the detector must fetch complete metadata again.
+    for (const auto& partial : json::array({
+            {{"Name", "pkg0"}, {"Description", nullptr}},
+            {{"Name", "pkg0"}, {"Description", nullptr}, {"Version", ""}},
+            {{"Name", "pkg0"}, {"Description", nullptr}, {"Version", nullptr}}})) {
+        aur_rpc::InfoResult absent_then_discovered;
+        absent_then_discovered.checked = {"pkg0"};
+        aur_cache::apply_info(absent_then_discovered);
+        aur_cache::merge_results(json::array({partial}));
+        assert(aur_cache::checked_recently("pkg0"));
+        clear_batches();
+        const auto before_partial = info_requests.load();
+        version_comparisons = 0;
+        const auto recovered = deps::detect_out_of_date();
+        assert(version_comparisons == 151);
+        assert(info_requests == before_partial + 1);
+        only_requested("pkg0");
+        assert(snapshot(recovered) == snapshot(forced_updates));
+        assert(std::any_of(recovered.begin(), recovered.end(), [](const auto& update) {
+            return update.name == "pkg0" && update.aur_version == "2-1";
+        }));
+    }
+    // System-upgrade startup loads stale metadata without refreshing unrelated
+    // cached names or sending a duplicate request before the explicit refresh.
+    json startup_cache;
+    std::ifstream(aur_cache::cache_path()) >> startup_cache;
+    for (auto& [name, stamp] : startup_cache["checked"].items()) { (void)name; stamp = 1; }
+    startup_cache["packages"]["unrelated"] = {{"Name", "unrelated"}, {"Version", "1"}};
+    startup_cache["packages"]["missing"] = {{"Name", "missing"}, {"Version", "9"}};
+    startup_cache["checked"]["unrelated"] = 1;
+    aur_cache::shutdown();
+    std::ofstream(aur_cache::cache_path()) << startup_cache;
+    const auto before_startup = info_requests.load();
+    aur_cache::init(false, aur_cache::InitMode::LoadOnly);
+    assert(info_requests == before_startup);
+    clear_batches();
+    // Force actual partial regular-file writes, independently of staging names.
+    // RPC sockets remain usable; successful answers stay available in memory.
+    {
+        FileSizeLimit limited{16};
+        assert(snapshot(deps::detect_out_of_date_async(true).get()) == snapshot(forced_updates));
+    }
+    assert(info_requests == before_startup + 2);
+    assert(aur_cache::checked_recently("pkg0") && aur_cache::checked_recently("missing"));
+    assert(!aur_cache::get("missing"));
+    json unchanged_disk;
+    std::ifstream(aur_cache::cache_path()) >> unchanged_disk;
+    assert(unchanged_disk == startup_cache);
+    assert(aur_cache::get("unrelated") && !aur_cache::checked_recently("unrelated"));
+    aur_cache::shutdown();
+    aur_cache::init(false, aur_cache::InitMode::LoadOnly);
+    assert(!aur_cache::checked_recently("pkg0") && !aur_cache::checked_recently("missing"));
+    assert(aur_cache::get("missing"));
+    assert(snapshot(deps::detect_out_of_date_async(true).get()) == snapshot(forced_updates));
+    assert(info_requests == before_startup + 4);
+    aur_cache::shutdown();
+    aur_cache::init(false, aur_cache::InitMode::LoadOnly);
+    assert(aur_cache::checked_recently("pkg0") && aur_cache::checked_recently("missing"));
     aur_cache::shutdown();
     server.stop();
     serving.join();

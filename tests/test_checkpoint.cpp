@@ -15,12 +15,37 @@
 #include <sstream>
 #include <thread>
 #include <unistd.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/file.h>
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 using namespace pacmkr;
 namespace {
 const auto parent = getpid();
+pid_t checkpoint_io_owner{};
+int checkpoint_output = -1;
+bool checkpoint_cloexec{}, checkpoint_fail_close{}, checkpoint_close_error{};
+unsigned checkpoint_close_calls{}, checkpoint_directory_syncs{};
+int checkpoint_lock_error{};
+unsigned checkpoint_lock_faults{};
+struct stat checkpoint_read_target{};
+int checkpoint_read_fault{};
+bool checkpoint_read_failed{};
+struct CheckpointIo {
+    explicit CheckpointIo(bool fail_close) {
+        assert(checkpoint_io_owner == 0);
+        checkpoint_io_owner = getpid();
+        checkpoint_output = -1;
+        checkpoint_cloexec = checkpoint_close_error = false;
+        checkpoint_fail_close = fail_close;
+        checkpoint_close_calls = checkpoint_directory_syncs = 0;
+    }
+    ~CheckpointIo() { checkpoint_io_owner = 0; }
+};
+
 std::map<std::string, std::string> packages;
 std::map<std::string, unsigned int> installations;
 bool interrupt_install{};
@@ -45,6 +70,68 @@ int resume(const fs::path& path) {
         saved.config, static_cast<int>(saved.options.build_jobs), saved.plan.build_only);
 }
 }
+extern "C" int __real_fsync(int descriptor);
+extern "C" ssize_t __real_read(int, void*, std::size_t);
+extern "C" ssize_t __wrap_read(int descriptor, void* buffer, std::size_t size) {
+    if (getpid() == parent && checkpoint_read_fault != 0) {
+        struct stat status{};
+        if (fstat(descriptor, &status) == 0 && status.st_dev == checkpoint_read_target.st_dev &&
+            status.st_ino == checkpoint_read_target.st_ino) {
+            if (checkpoint_read_fault == 2) {
+                checkpoint_read_fault = 0;
+                checkpoint_read_failed = true;
+                errno = EIO;
+                return -1;
+            }
+            const auto count = __real_read(descriptor, buffer, size);
+            if (count > 0) checkpoint_read_fault = 2;
+            return count;
+        }
+    }
+    return __real_read(descriptor, buffer, size);
+}
+extern "C" int __real_flock(int, int);
+extern "C" int __wrap_flock(int descriptor, int operation) {
+    if (getpid() == parent && checkpoint_lock_error != 0) {
+        assert(operation == (LOCK_EX | LOCK_NB));
+        errno = checkpoint_lock_error;
+        checkpoint_lock_error = 0;
+        ++checkpoint_lock_faults;
+        return -1;
+    }
+    return __real_flock(descriptor, operation);
+}
+extern "C" int __real_close(int descriptor);
+extern "C" int __wrap_fsync(int descriptor) {
+    if (getpid() == checkpoint_io_owner) {
+        struct stat status{};
+        assert(fstat(descriptor, &status) == 0);
+        if (S_ISREG(status.st_mode)) {
+            checkpoint_output = descriptor;
+            const auto flags = fcntl(descriptor, F_GETFD);
+            checkpoint_cloexec = flags >= 0 && (flags & FD_CLOEXEC) != 0;
+        } else if (S_ISDIR(status.st_mode)) ++checkpoint_directory_syncs;
+    }
+    return __real_fsync(descriptor);
+}
+extern "C" int __wrap_close(int descriptor) {
+    if (getpid() == checkpoint_io_owner && descriptor == checkpoint_output) {
+        struct stat status{};
+        if (fstat(descriptor, &status) == 0 && S_ISREG(status.st_mode)) {
+            ++checkpoint_close_calls;
+            if (checkpoint_fail_close) {
+                const auto result = __real_close(descriptor);
+                checkpoint_fail_close = false;
+                checkpoint_close_error = true;
+                if (result != 0) return result;
+                errno = EIO;
+                return -1;
+            }
+        }
+    }
+    return __real_close(descriptor);
+}
+
 namespace pacmkr::alpm {
 bool uses_system_root() { return false; }
 void reload() { assert(getpid() == parent); }
@@ -133,20 +220,79 @@ printf '%s %s any\n' "$name" "$version" > "$name.pkg.tar"
     };
     const std::map<std::string, std::vector<std::string>> edges{{"dep", {}}, {"app", {"dep"}}};
     const std::map<std::string, std::string> directories{{"dep", create("dep")}, {"app", create("app")}};
+    const auto declared_target = root / "declared-target";
+    fs::create_directories(declared_target / "nested");
+    fs::create_directory_symlink(declared_target / "nested", root / "declared-link");
+    const auto declared_path = root / "declared-link" / ".." / "declared-input";
+    write(declared_target / "declared-input", "intended local input\n");
+    write(root / "declared-input", "unrelated local input\n");
+    const auto app_recipe = fs::path(directories.at("app")) / "PKGBUILD";
+    write(app_recipe, read(app_recipe) + "source=('" + declared_path.string() + "')\nsha256sums=('SKIP')\n"
+        "install='" + declared_path.string() + "'\nchangelog='" + declared_path.string() + "'\n");
+    const auto input_directory = fs::path(directories.at("app")) / "source-tree";
+    fs::create_directory(input_directory);
+    fs::permissions(input_directory, fs::perms::owner_all);
     cli::Cli cli;
     cli.install = true;
-    cli.checkpoint = root / "plan.json";
+    const auto generated_target = root / "generated-target";
+    fs::create_directories(generated_target / "nested");
+    const auto generated_link = fs::path(directories.at("app")) / "src";
+    fs::create_directory_symlink(generated_target / "nested", generated_link);
+    fs::create_directory(generated_target / "cache");
+    const auto generated_alias = fs::path(directories.at("app")) / "generated-alias";
+    fs::create_directory_symlink(generated_target / "cache", generated_alias);
+    cli.extra_env = {"LOGDEST=" + (generated_link / ".." / "source-tree").string(),
+        "BUILDDIR=" + generated_alias.string()};
+    const auto checkpoint_target = root / "checkpoint-target";
+    fs::create_directories(checkpoint_target / "nested");
+    fs::create_directory_symlink(checkpoint_target / "nested", root / "checkpoint-link");
+    const auto decoy_checkpoint = root / "plan.json";
+    write(decoy_checkpoint, "unrelated checkpoint");
+    cli.checkpoint = root / "checkpoint-link" / ".." / "plan.json";
     cli.mflags = {"-j2"};
     write(control / "app.fail", "");
     assert(build::run_build_plan(edges, directories, cli, {}, 2) == 7);
     assert(count("dep") == 1 && count("app") == 1 && installations["dep"] == 1 && installations["app"] == 0);
+    assert(fs::is_regular_file(checkpoint_target / "plan.json"));
+    assert(fs::is_regular_file(checkpoint_target / "plan.json.lock"));
+    assert(!fs::exists(root / "plan.json.lock"));
+    assert(read(decoy_checkpoint) == "unrelated checkpoint");
     auto state = checkpoint_data(cli.checkpoint);
     assert(state.at("stages") == json::array({0}));
+    const auto& generated_rules = state.at("rules").at(directories.at("app")).at("generated");
+    assert(std::find(generated_rules.begin(), generated_rules.end(), (generated_target / "source-tree").string()) != generated_rules.end());
+    assert(std::find(generated_rules.begin(), generated_rules.end(), input_directory.string()) == generated_rules.end());
+    assert(std::find(generated_rules.begin(), generated_rules.end(), generated_alias.string()) != generated_rules.end());
+    assert(std::find(generated_rules.begin(), generated_rules.end(), (generated_target / "cache").string()) != generated_rules.end());
     assert(state.at("built").contains(directories.at("dep")));
     assert(!state.at("complete").get<bool>());
     fs::remove(control / "app.fail");
     assert(resume(cli.checkpoint) == 0);
     assert(count("dep") == 1 && count("app") == 2 && installations["dep"] == 1 && installations["app"] == 1);
+    assert(resume(cli.checkpoint) == 0 && count("app") == 2 && installations["app"] == 1);
+    const auto& declared_rules = state.at("rules").at(directories.at("app")).at("local");
+    assert(declared_rules == json::array({declared_path.string(), declared_path.string(), declared_path.string()}));
+    write(declared_target / "declared-input", "changed local input\n");
+    fails([&] { (void)resume(cli.checkpoint); }, "recipe or local inputs changed");
+    assert(read(root / "declared-input") == "unrelated local input\n");
+    write(declared_target / "declared-input", "intended local input\n");
+    assert(resume(cli.checkpoint) == 0 && count("app") == 2 && installations["app"] == 1);
+    const auto directory_time = fs::last_write_time(input_directory);
+    fs::permissions(input_directory, fs::perms::owner_read | fs::perms::owner_exec);
+    fails([&] { (void)resume(cli.checkpoint); }, "recipe or local inputs changed");
+    fs::permissions(input_directory, fs::perms::owner_all);
+    fs::last_write_time(input_directory, directory_time - std::chrono::hours(1));
+    fails([&] { (void)resume(cli.checkpoint); }, "recipe or local inputs changed");
+    fs::last_write_time(input_directory, directory_time);
+    fs::remove(input_directory);
+    fails([&] { (void)resume(cli.checkpoint); }, "recipe or local inputs changed");
+    fs::create_directory(input_directory);
+    fs::permissions(input_directory, fs::perms::owner_all);
+    fs::last_write_time(input_directory, directory_time);
+    const auto log_named_directory = fs::path(directories.at("app")) / "feature.log";
+    fs::create_directory(log_named_directory);
+    fails([&] { (void)resume(cli.checkpoint); }, "recipe or local inputs changed");
+    fs::remove(log_named_directory);
     assert(resume(cli.checkpoint) == 0 && count("app") == 2 && installations["app"] == 1);
 
     const auto original_recipe = read(fs::path(directories.at("app")) / "PKGBUILD");
@@ -192,9 +338,52 @@ printf '%s %s any\n' "$name" "$version" > "$name.pkg.tar"
         const auto saved = build::checkpoint::read(cli.checkpoint);
         build::checkpoint::Session held(saved.plan, saved.options, saved.config);
         fails([&] { (void)resume(cli.checkpoint); }, "already in use");
+        fails([&] { (void)resume(checkpoint_target / "plan.json"); }, "already in use");
+        assert(read(decoy_checkpoint) == "unrelated checkpoint");
+    }
+    {
+        const auto saved = build::checkpoint::read(cli.checkpoint);
+        checkpoint_lock_error = EINTR;
+        {
+            build::checkpoint::Session retried(saved.plan, saved.options, saved.config);
+            assert(checkpoint_lock_error == 0 && checkpoint_lock_faults == 1);
+        }
+        checkpoint_lock_error = EIO;
+        fails([&] { build::checkpoint::Session denied(saved.plan, saved.options, saved.config); }, "cannot lock checkpoint");
+        assert(checkpoint_lock_error == 0 && checkpoint_lock_faults == 2);
+        auto invalid = saved.options;
+        invalid.resume = fs::path{(root / "invalid-path" / "checkpoint").string() + std::string(1, '\0') + "suffix"};
+        fails([&] { build::checkpoint::Session denied(saved.plan, invalid, saved.config); }, "invalid checkpoint path");
+        assert(!fs::exists(root / "invalid-path"));
+    }
+    const auto io_checkpoint = root / "checkpoint-io.json";
+    for (const bool fail_close : {true, false}) {
+        fs::copy_file(cli.checkpoint, io_checkpoint, fs::copy_options::overwrite_existing);
+        const auto saved = build::checkpoint::read(io_checkpoint);
+        build::checkpoint::Session session(saved.plan, saved.options, saved.config);
+        const auto previous = read(io_checkpoint);
+        {
+            CheckpointIo observation{fail_close};
+            if (fail_close) fails([&] { session.begin_sync(); }, "cannot close checkpoint");
+            else session.begin_sync();
+            assert(checkpoint_cloexec && checkpoint_close_calls == 1);
+            assert(checkpoint_close_error == fail_close);
+            assert(checkpoint_directory_syncs == (fail_close ? 0u : 1u));
+        }
+        if (fail_close) assert(read(io_checkpoint) == previous);
+        else assert(checkpoint_data(io_checkpoint).at("phase") == "sync");
+        (void)build::checkpoint::read(io_checkpoint); // Digest and private-file checks still pass.
+        for (const auto& entry : fs::directory_iterator(root))
+            assert(!entry.path().filename().string().starts_with("checkpoint-io.json.tmp."));
     }
     fs::create_symlink(cli.checkpoint, root / "link.json");
     fails([&] { (void)resume(root / "link.json"); }, "private, user-owned regular file");
+    const auto fifo_checkpoint = root / "checkpoint-fifo";
+    assert(mkfifo(fifo_checkpoint.c_str(), 0600) == 0);
+    fails([&] { (void)build::checkpoint::read(fifo_checkpoint); }, "private, user-owned regular file");
+    const auto invalid_checkpoint = fs::path{cli.checkpoint.string() + std::string(1, '\0') + "suffix"};
+    fails([&] { (void)build::checkpoint::read(invalid_checkpoint); }, "invalid checkpoint path");
+    (void)build::checkpoint::read(cli.checkpoint); // Rejected reads preserve the valid checkpoint.
     fs::permissions(cli.checkpoint, fs::perms::group_read, fs::perm_options::add);
     fails([&] { (void)resume(cli.checkpoint); }, "private, user-owned regular file");
     fs::permissions(cli.checkpoint, fs::perms::group_read, fs::perm_options::remove);
@@ -268,7 +457,34 @@ printf '%s %s any\n' "$name" "$version" > "$name.pkg.tar"
     assert(build::run_build_plan(vcs_edges, vcs_dirs, cli, {}, 2) == 7);
     assert(packages.at("vcs") == "2");
     fs::remove(control / "vcsapp.fail");
+    // A valid recipe prefix followed by a read error cannot earn a resume.
+    const auto vcs_checkpoint = read(cli.checkpoint);
+    assert(stat((fs::path(vcs_dirs.at("vcs")) / "PKGBUILD").c_str(), &checkpoint_read_target) == 0);
+    checkpoint_read_fault = 1;
+    fails([&] { (void)resume(cli.checkpoint); }, "cannot read complete checkpoint input");
+    assert(checkpoint_read_failed && checkpoint_read_fault == 0);
+    assert(read(cli.checkpoint) == vcs_checkpoint && count("vcs") == 1);
     assert(resume(cli.checkpoint) == 0 && count("vcs") == 1);
+    // Repeated declarations share the content budget and digest for one path.
+    const auto budget_directory = fs::path(create("budget"));
+    write(budget_directory / "shared.log", "");
+    fs::resize_file(budget_directory / "shared.log", 48 * 1024 * 1024);
+    write(budget_directory / "PKGBUILD", "pkgname=budget\npkgver=1\npkgrel=1\narch=('any')\n"
+        "source=('shared.log')\nsha256sums=('SKIP')\ninstall=shared.log\nchangelog=shared.log\npackage() { :; }\n");
+    cli.checkpoint = root / "budget.json";
+    assert(build::run_build_plan({{"budget", {}}}, {{"budget", budget_directory.string()}}, cli, {}, 1) == 0);
+    assert(resume(cli.checkpoint) == 0 && count("budget") == 1 && installations["budget"] == 1);
+    const auto excessive_directory = fs::path(create("excessive"));
+    write(excessive_directory / "first.log", "");
+    write(excessive_directory / "second.log", "");
+    fs::resize_file(excessive_directory / "first.log", 48 * 1024 * 1024);
+    fs::resize_file(excessive_directory / "second.log", 81 * 1024 * 1024);
+    write(excessive_directory / "PKGBUILD", "pkgname=excessive\npkgver=1\npkgrel=1\narch=('any')\n"
+        "source=('first.log' 'second.log')\nsha256sums=('SKIP' 'SKIP')\npackage() { :; }\n");
+    cli.checkpoint = root / "excessive.json";
+    fails([&] { (void)build::run_build_plan({{"excessive", {}}}, {{"excessive", excessive_directory.string()}}, cli, {}, 1); },
+        "checkpoint input budget exceeded");
+    assert(count("excessive") == 0);
     fs::remove_all(root);
     std::cout << "Checkpoint recovery and validation regressions passed\n";
 }

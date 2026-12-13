@@ -7,6 +7,7 @@
 #include "pacmkr/core/error.h"
 #include "pacmkr/core/optimize.h"
 #include "pacmkr/core/process.h"
+#include "pacmkr/core/file_io.h"
 #include "pacmkr/app/terminal.h"
 #include <json.hpp>
 #include <algorithm>
@@ -112,7 +113,9 @@ void private_file(int descriptor) {
         throw package_error("checkpoint must be a private, user-owned regular file");
 }
 json read_json(const fs::path& path) {
-    process::FileDescriptor input{open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)};
+    if (path.empty() || path.native().find('\0') != std::string::npos)
+        throw package_error("invalid checkpoint path");
+    process::FileDescriptor input{open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)};
     private_file(input.get());
     std::string text;
     std::array<char, 8192> bytes;
@@ -133,11 +136,11 @@ json read_json(const fs::path& path) {
 }
 void save_json(const fs::path& path, const json& data) {
     auto pattern = path.string() + ".tmp.XXXXXX";
-    process::FileDescriptor output{mkstemp(pattern.data())};
+    process::FileDescriptor output{mkostemp(pattern.data(), O_CLOEXEC)};
     if (output.get() < 0) throw package_error("cannot create checkpoint temporary file");
     struct Cleanup {
-        fs::path path;
-        ~Cleanup() { std::error_code error; fs::remove(path, error); }
+        const std::string& path;
+        ~Cleanup() { (void)::unlink(path.c_str()); }
     } cleanup{pattern};
     auto checked = data;
     checked["sha256"] = sha256_text(data.dump());
@@ -151,16 +154,16 @@ void save_json(const fs::path& path, const json& data) {
         written += static_cast<std::size_t>(count);
     }
     if (fsync(output.get()) != 0) throw package_error("cannot sync checkpoint");
+    if (::close(output.release()) != 0) throw package_error("cannot close checkpoint");
     fs::rename(pattern, path);
     process::FileDescriptor parent{open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
     if (parent.get() < 0 || fsync(parent.get()) != 0) throw package_error("cannot sync checkpoint directory");
 }
 
 std::string file_text(const fs::path& path) {
-    if (fs::file_size(path) > 64 * 1024 * 1024) throw package_error("checkpoint input exceeds 64 MiB: " + path.string());
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw package_error("cannot read checkpoint input: " + path.string());
-    return {std::istreambuf_iterator<char>(file), {}};
+    auto text = file_io::read_regular_file(path, 64 * 1024 * 1024);
+    if (!text) throw package_error("cannot read complete checkpoint input: " + path.string());
+    return std::move(*text);
 }
 std::map<std::string, std::string> environment(const cli::Cli& cli) {
     std::map<std::string, std::string> result;
@@ -243,7 +246,7 @@ json input_rules(const fs::path& recipe, const cli::Cli& cli, const config::Conf
             source.erase(0, alias + 2);
         }
         if (source.find("://") == std::string::npos) {
-            result["local"].push_back(fs::absolute(root / source).lexically_normal().string());
+            result["local"].push_back(fs::absolute(root / source).string());
             continue;
         }
         if (name.empty()) {
@@ -265,12 +268,15 @@ json input_rules(const fs::path& recipe, const cli::Cli& cli, const config::Conf
         if (env.contains(name)) directory = env.at(name);
         else if (std::string(name) == "PKGDEST") directory = config.pkgdest;
         if (!directory.empty()) {
-            directory = fs::absolute(root / directory).lexically_normal();
+            const auto specified = fs::absolute(root / directory);
+            directory = fs::weakly_canonical(specified);
+            if (specified != directory && specified != root)
+                result["generated"].push_back(specified.string());
             if (directory != root) result["generated"].push_back(directory.string());
         }
     }
     for (const auto& filename : {metadata.install, metadata.changelog})
-        if (!filename.empty()) result["local"].push_back(fs::absolute(root / filename).lexically_normal().string());
+        if (!filename.empty()) result["local"].push_back(fs::absolute(root / filename).string());
     return result;
 }
 
@@ -281,8 +287,12 @@ std::string inputs(const fs::path& root, const json& rules, const fs::path& chec
     const fs::path recipe = rules.at("recipe").get<std::string>();
     const auto add = [&](const fs::path& path) {
         if (!fs::is_regular_file(path)) throw package_error("unsupported checkpoint input: " + path.string());
-        bytes += fs::file_size(path);
-        if (++count > 4096 || bytes > 128 * 1024 * 1024) throw package_error("checkpoint input budget exceeded");
+        const auto key = path.string();
+        if (data.contains(key)) return;
+        const auto size = fs::file_size(path);
+        if (++count > 4096 || size > 128 * 1024 * 1024 - bytes)
+            throw package_error("checkpoint input budget exceeded");
+        bytes += size;
         std::string hash;
         if (path == recipe && rules.at("dynamic_version").get<bool>()) {
             std::istringstream file(file_text(path));
@@ -292,7 +302,7 @@ std::string inputs(const fs::path& root, const json& rules, const fs::path& chec
                     line.starts_with("pkgrel=") ? "pkgrel=@dynamic@" : line) + '\n';
             hash = sha256_text(normalized);
         } else hash = sha256_file(path);
-        data[path.string()] = {hash, static_cast<unsigned int>(fs::status(path).permissions()),
+        data[key] = {hash, static_cast<unsigned int>(fs::status(path).permissions()),
             fs::is_symlink(fs::symlink_status(path)) ? fs::read_symlink(path).string() : ""};
     };
     std::set<fs::path> excluded;
@@ -310,11 +320,17 @@ std::string inputs(const fs::path& root, const json& rules, const fs::path& chec
         if (first == ".git" || first == "src" || first == "pkg" || excluded.contains(path) ||
             path == checkpoint || path == checkpoint.string() + ".lock" ||
             path.string().starts_with(checkpoint.string() + ".tmp.") ||
-            (path.parent_path() == root && (filename.find(".pkg.tar") != std::string::npos || build_log))) {
+            (it->is_regular_file() && path.parent_path() == root &&
+                (filename.find(".pkg.tar") != std::string::npos || build_log))) {
             if (it->is_directory()) it.disable_recursion_pending();
             continue;
         }
-        if (it->is_directory() && !it->is_symlink()) continue;
+        if (it->is_directory() && !it->is_symlink()) {
+            if (++count > 4096) throw package_error("checkpoint input budget exceeded");
+            data[path.string()] = {"directory", static_cast<unsigned int>(it->status().permissions()),
+                it->last_write_time().time_since_epoch().count()};
+            continue;
+        }
         add(path);
     }
     for (const auto& value : rules.at("local")) add(value.get<std::string>());
@@ -375,7 +391,7 @@ Saved read(const fs::path& path) {
     require_unprivileged();
     const auto data = read_json(path);
     Saved result{plan_from(data.at("plan")), options_from(data.at("options")), config_from(data.at("config"))};
-    result.options.resume = fs::absolute(path).lexically_normal();
+    result.options.resume = fs::absolute(path);
     return result;
 }
 
@@ -418,11 +434,19 @@ Session::Session(const Plan& plan, const cli::Cli& options, const config::Config
     auto& state = *impl_;
     state.options = options;
     state.config = config;
-    state.path = fs::absolute(options.resume.empty() ? options.checkpoint : options.resume).lexically_normal();
+    const auto& selected = options.resume.empty() ? options.checkpoint : options.resume;
+    if (selected.native().find('\0') != std::string::npos) throw package_error("invalid checkpoint path");
+    const auto absolute = fs::absolute(selected);
+    state.path = fs::weakly_canonical(absolute.parent_path()) / absolute.filename();
     fs::create_directories(state.path.parent_path());
     state.lock = process::FileDescriptor{open((state.path.string() + ".lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)};
     private_file(state.lock.get());
-    if (flock(state.lock.get(), LOCK_EX | LOCK_NB) != 0) throw package_error("checkpoint is already in use");
+    int locked;
+    do { locked = flock(state.lock.get(), LOCK_EX | LOCK_NB); } while (locked != 0 && errno == EINTR);
+    if (locked != 0) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN) throw package_error("checkpoint is already in use");
+        throw package_error("cannot lock checkpoint: " + std::error_code(errno, std::generic_category()).message());
+    }
     const auto current_context = context(options, config);
     if (!options.resume.empty()) {
         state.data = read_json(state.path);

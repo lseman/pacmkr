@@ -71,7 +71,7 @@ _pacmkr() {
             return
             ;;
         --sortby)
-            COMPREPLY=( $(compgen -W 'votes popular updated' -- "$cur") )
+            COMPREPLY=( $(compgen -W 'relevance votes popular updated' -- "$cur") )
             return
             ;;
         --ignore|--ignoregroup)

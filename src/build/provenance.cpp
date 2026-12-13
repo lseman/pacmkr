@@ -3,12 +3,17 @@
 #include "pacmkr/backend/devel.h"
 #include "pacmkr/core/error.h"
 #include "pacmkr/core/process.h"
+#include "pacmkr/core/atomic_file.h"
+#include "pacmkr/core/file_io.h"
 #include <json.hpp>
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <fcntl.h>
-#include <fstream>
+#include <map>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <unistd.h>
 
@@ -22,23 +27,28 @@ if [[ $(declare -p buildenv_functions 2>/dev/null) = 'declare -ar'* ]]; then
     _pacmkr_original=$(declare -f prepare_buildenv)
     eval "${_pacmkr_original/prepare_buildenv /_pacmkr_original_prepare_buildenv }"
     unset _pacmkr_original
-    prepare_buildenv() { _pacmkr_original_prepare_buildenv "$@"; buildenv_pacmkr_sources; }
+    prepare_buildenv() { _pacmkr_original_prepare_buildenv "$@" || return $?; buildenv_pacmkr_sources; }
 else
     buildenv_functions+=('buildenv_pacmkr_sources')
 fi
 buildenv_pacmkr_sources() {
     local output="$PACMKR_SOURCE_RECEIPT.start"
     (( INFAKEROOT )) && output="$PACMKR_SOURCE_RECEIPT.end"
-    local temporary="$output.$BASHPID" netfile url fragment ref directory commit name
+    local temporary netfile protocol url fragment ref directory commit name
     local -a all_sources
-    get_all_sources_for_arch all_sources
+    rm -f -- "$output" || return 1
+    get_all_sources_for_arch all_sources || return 1
+    temporary=$(mktemp -- "$output.XXXXXX") || return 1
     {
         printf '%s\0' PACMKR-SOURCES-1
         for name in "${pkgname[@]}"; do printf '%s\0%s\0' package "$name"; done
         for netfile in "${all_sources[@]}"; do
-            [[ $(get_protocol "$netfile") = git ]] || continue
-            url=$(get_url "$netfile"); url=${url#git+}
-            fragment=$(get_uri_fragment "$netfile")
+            protocol=$(get_protocol "$netfile") || { rm -f -- "$temporary"; return 1; }
+            [[ $protocol = git ]] || continue
+            if ! url=$(get_url "$netfile") || ! fragment=$(get_uri_fragment "$netfile"); then
+                rm -f -- "$temporary"; return 1;
+            fi
+            url=${url#git+}
             ref=HEAD
             if [[ -n $fragment ]]; then
                 case "$fragment" in
@@ -48,21 +58,26 @@ buildenv_pacmkr_sources() {
                 esac
             fi
             url=${url%%#*}; url=${url%%\?*}
-            directory=$(get_filename "$netfile")
-            commit=$(git -C "$srcdir/${directory##*/}" rev-parse --verify 'HEAD^{commit}') || {
-                rm -f "$temporary"; return 1;
+            directory=$(get_filename "$netfile") || { rm -f -- "$temporary"; return 1; }
+            directory=${directory##*/}
+            if [[ -z $url || -z $directory || $directory = . || $directory = .. ]]; then
+                rm -f -- "$temporary"; return 1;
+            fi
+            commit=$(git -C "$srcdir/$directory" rev-parse --verify 'HEAD^{commit}') || {
+                rm -f -- "$temporary"; return 1;
             }
             printf '%s\0%s\0%s\0%s\0' source "$url" "$ref" "$commit"
         done
         printf '%s\0' complete
-    } > "$temporary" || return 1
-    mv -f -- "$temporary" "$output"
+    } >| "$temporary" || { rm -f -- "$temporary"; return 1; }
+    mv -fT -- "$temporary" "$output" || { rm -f -- "$temporary"; return 1; }
 }
 )SH";
 
 json snapshot(const fs::path& path) {
-    if (fs::file_size(path) > 1024 * 1024) throw source_error("oversized source receipt");
-    std::ifstream input(path, std::ios::binary);
+    auto text = file_io::read_regular_file(path, 1024 * 1024);
+    if (!text) throw source_error("cannot read complete source receipt");
+    std::istringstream input(std::move(*text), std::ios::in | std::ios::binary);
     const auto next = [&] {
         std::string value;
         if (!std::getline(input, value, '\0') || input.eof()) throw source_error("truncated source receipt");
@@ -70,12 +85,16 @@ json snapshot(const fs::path& path) {
     };
     if (next() != "PACMKR-SOURCES-1") throw source_error("unknown source receipt");
     json result{{"packages", json::array()}, {"sources", json::array()}};
+    std::map<std::pair<std::string, std::string>, std::string> heads;
     for (;;) {
         const auto kind = next();
         if (kind == "complete") break;
         if (kind == "package") result["packages"].push_back(next());
         else if (kind == "source") {
             const auto url = next(), ref = next(), commit = next();
+            if (!devel::valid_revision({{url, ref}, commit})) throw source_error("invalid captured source revision");
+            const auto [entry, inserted] = heads.emplace(std::pair{url, ref}, commit);
+            if (!inserted && entry->second != commit) throw source_error("conflicting captured source revisions");
             result["sources"].push_back({{"url", url}, {"ref", ref}, {"commit", commit}});
         } else throw source_error("invalid source receipt entry");
     }
@@ -83,9 +102,36 @@ json snapshot(const fs::path& path) {
     return result;
 }
 
+void write_receipt(const fs::path& path, const std::string& contents) {
+    // Receipts travel with archives: retain normal 0666-and-umask permissions,
+    // while staging in an exclusive private directory without existing aliases.
+    auto directory = (path.parent_path() / ".pacmkr-receipt-XXXXXX").string();
+    if (!mkdtemp(directory.data())) throw source_error("cannot stage archive source receipt");
+    std::string temporary;
+    struct Cleanup {
+        const std::string& directory;
+        const std::string& file;
+        ~Cleanup() {
+            if (!file.empty()) (void)::unlink(file.c_str());
+            (void)::rmdir(directory.c_str());
+        }
+    } cleanup{directory, temporary};
+    temporary = directory + "/receipt";
+    process::FileDescriptor output{open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666)};
+    if (output.get() < 0) throw source_error("cannot create archive source receipt");
+    for (std::size_t written = 0; written < contents.size();) {
+        const auto count = write(output.get(), contents.data() + written, contents.size() - written);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) throw source_error("cannot write archive source receipt");
+        written += static_cast<std::size_t>(count);
+    }
+    if (close(output.release()) != 0) throw source_error("cannot close archive source receipt");
+    fs::rename(temporary, path);
+}
+
 std::string package_name(const fs::path& archive) {
     int descriptors[2];
-    if (pipe2(descriptors, O_CLOEXEC) != 0) throw source_error("cannot read archive metadata");
+    if (process::pipe_cloexec(descriptors) != 0) throw source_error("cannot read archive metadata");
     process::FileDescriptor reader{descriptors[0]}, writer{descriptors[1]};
     const auto pid = fork();
     if (pid < 0) throw source_error("cannot start archive metadata reader");
@@ -112,9 +158,16 @@ std::string package_name(const fs::path& archive) {
     }
     if (child.wait().value_or(1) != 0) throw source_error("cannot extract .PKGINFO");
     std::istringstream lines(output);
-    for (std::string line; std::getline(lines, line);)
-        if (line.starts_with("pkgname = ")) return line.substr(10);
-    throw source_error("missing archive package name");
+    std::optional<std::string> name;
+    for (std::string line; std::getline(lines, line);) {
+        if (line.find('\0') != std::string::npos) throw source_error("NUL byte in archive package metadata");
+        if (line.starts_with("pkgname = ")) {
+            if (name) throw source_error("duplicate archive package name");
+            name = line.substr(10);
+        }
+    }
+    if (!name || name->empty()) throw source_error("missing archive package name");
+    return *name;
 }
 }
 
@@ -135,14 +188,25 @@ fs::path prepare(const fs::path& log_directory, const fs::path& library) {
 }
 
 void write_hook(const fs::path& path) {
-    std::ofstream output(path);
-    output << hook;
-    output.flush();
-    if (!output) throw source_error("cannot write source capture hook");
+    try { atomic_file::write_private(path, hook); }
+    catch (const std::exception& error) {
+        throw source_error("cannot write source capture hook: " + std::string(error.what()));
+    }
 }
 
 bool publish(const fs::path& log_directory, const std::vector<std::string>& archives) {
     try {
+        std::set<fs::path> archive_entries;
+        for (const auto& archive : archives) {
+            if (archive.empty() || archive.find('\0') != std::string::npos || !fs::is_regular_file(archive))
+                throw source_error("invalid archive source-receipt path");
+            const auto path = fs::absolute(archive);
+            archive_entries.insert(fs::canonical(path.parent_path()) / path.filename());
+        }
+        for (auto sidecar : archive_entries) {
+            sidecar += ".pacmkr-sources.json";
+            if (archive_entries.contains(sidecar)) throw source_error("overlapping archive source-receipt paths");
+        }
         for (const auto& archive : archives) {
             std::error_code error;
             fs::remove(archive + ".pacmkr-sources.json", error);
@@ -151,21 +215,16 @@ bool publish(const fs::path& log_directory, const std::vector<std::string>& arch
         const auto start = snapshot(log_directory / "sources.start");
         const auto end = snapshot(log_directory / "sources.end");
         if (start != end || start["sources"].empty()) return false;
+        bool published = false;
         for (const auto& archive : archives) {
             const auto name = package_name(archive);
             if (std::find(start["packages"].begin(), start["packages"].end(), name) == start["packages"].end()) continue;
             const auto path = fs::path(archive + ".pacmkr-sources.json");
-            auto temporary = path;
-            temporary += ".tmp-" + std::to_string(getpid());
-            std::ofstream output(temporary);
-            output << json{{"format", 1}, {"name", name}, {"sources", start["sources"]},
-                           {"sha256", artifact_cache::sha256_file(archive)}}.dump();
-            output.flush();
-            if (!output) throw source_error("cannot write archive source receipt");
-            output.close();
-            fs::rename(temporary, path);
+            write_receipt(path, json{{"format", 1}, {"name", name}, {"sources", start["sources"]},
+                           {"sha256", artifact_cache::sha256_file(archive)}}.dump());
+            published = true;
         }
-        return true;
+        return published;
     } catch (const std::exception&) { return false; }
 }
 
@@ -184,17 +243,25 @@ void installed(const std::vector<std::string>& archives) {
                 continue;
             }
             name = package_name(archive);
-            if (fs::file_size(path) > 1024 * 1024) throw source_error("oversized source receipt");
-            std::ifstream input(path);
-            const auto data = json::parse(input);
+            const auto input = file_io::read_regular_file(path, 1024 * 1024);
+            if (!input) throw source_error("cannot read complete source receipt");
+            const auto data = json::parse(*input);
             if (data.at("format") != 1 || data.at("name") != name ||
                 data.at("sha256") != artifact_cache::sha256_file(archive)) throw source_error("stale source receipt");
-            devel::BuiltPackage package{data.at("name").get<std::string>(), {}};
-            for (const auto& source : data.at("sources"))
-                package.revisions.push_back({{source.at("url"), source.at("ref")}, source.at("commit")});
-            for (const auto& revision : package.revisions)
+            const auto& sources = data.at("sources");
+            if (!sources.is_array() || sources.empty()) throw source_error("missing source receipt revisions");
+            devel::BuiltPackage package{name, {}};
+            std::map<std::pair<std::string, std::string>, std::string> heads;
+            for (const auto& source : sources) {
+                devel::Revision revision{{source.at("url"), source.at("ref")}, source.at("commit")};
                 if (!devel::valid_revision(revision)) throw source_error("invalid source receipt revision");
-            if (!package.revisions.empty()) packages.push_back(std::move(package));
+                const auto [entry, inserted] = heads.emplace(
+                    std::pair{revision.source.url, revision.source.ref}, revision.commit);
+                if (!inserted && entry->second != revision.commit)
+                    throw source_error("conflicting source receipt revisions");
+                if (inserted) package.revisions.push_back(std::move(revision));
+            }
+            packages.push_back(std::move(package));
         } catch (const std::exception&) {
             if (!name.empty() && tracked.contains(name)) packages.push_back({name, {}});
         }

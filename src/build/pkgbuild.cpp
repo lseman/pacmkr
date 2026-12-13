@@ -1,11 +1,13 @@
 #include "pacmkr/build/pkgbuild.h"
 #include "pacmkr/build/privileges.h"
 #include "pacmkr/core/error.h"
+#include "pacmkr/core/process.h"
 
 #include <fstream>
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdlib>
 #include <map>
 #include <sys/wait.h>
 #include <sys/utsname.h>
@@ -99,12 +101,20 @@ struct EvaluatedMetadata {
     std::vector<std::string> functions;
 };
 
+std::string active_architecture(const Pkgbuild& pkg) {
+    if (const auto it = pkg.variables.find("CARCH"); it != pkg.variables.end())
+        return it->second;
+    if (const auto* value = std::getenv("CARCH"); value && *value) return value;
+    struct utsname system_info{};
+    return uname(&system_info) == 0 ? system_info.machine : "";
+}
+
 std::vector<std::string> nul_fields(const std::string& data) {
     std::vector<std::string> fields;
     size_t begin = 0;
     while (begin < data.size()) {
         const auto end = data.find('\0', begin);
-        if (end == std::string::npos) break;
+        if (end == std::string::npos) throw pkgbuild_error(0, "Truncated NUL-delimited metadata field");
         fields.push_back(data.substr(begin, end - begin));
         begin = end + 1;
     }
@@ -123,15 +133,20 @@ export CARCH="${CARCH:-$(uname -m)}"
 export startdir="$PWD"
 export srcdir="$PWD/src"
 export pkgdir="$PWD/pkg"
-source "$1"
+source "./$1"
+
+# Capture functions before defining evaluator-only protocol helpers.
+while IFS= read -r name; do
+    printf 'F\0%s\0\0' "$name" >&3
+done < <(compgen -A function)
 
 emit_scalar() {
     declare -p "$1" >/dev/null 2>&1 || return 0
     printf 'S\0%s\0%s\0' "$1" "${!1}" >&3
 }
 emit_array() {
-    declare -p "$1" >/dev/null 2>&1 || return 0
     printf 'Z\0%s\0\0' "$1" >&3
+    declare -p "$1" >/dev/null 2>&1 || return 0
     local -n values="$1"
     local value
     for value in "${values[@]}"; do
@@ -139,24 +154,22 @@ emit_array() {
     done
 }
 
-for name in pkgbase epoch pkgver pkgrel pkgdesc url install changelog; do emit_scalar "$name"; done
+for name in CARCH pkgbase epoch pkgver pkgrel pkgdesc url install changelog; do emit_scalar "$name"; done
 for name in pkgname arch license depends makedepends checkdepends optdepends \
             options backup conflicts provides replaces groups source noextract validpgpkeys \
             md5sums sha1sums sha224sums sha256sums sha384sums sha512sums b2sums; do
     emit_array "$name"
 done
-for prefix in source md5sums sha1sums sha224sums sha256sums sha384sums sha512sums b2sums; do
+for prefix in depends makedepends checkdepends optdepends provides conflicts replaces options \
+              source md5sums sha1sums sha224sums sha256sums sha384sums sha512sums b2sums; do
     emit_array "${prefix}_${CARCH}"
 done
-while read -r _ _ name; do
-    case "$name" in
-        prepare|build|check|package|pkgver|package_*) printf 'F\0%s\0\0' "$name" >&3 ;;
-    esac
-done < <(declare -F)
 )BASH";
 
+    const auto working_directory = path.parent_path();
+    const auto filename = path.filename();
     int descriptors[2];
-    if (pipe(descriptors) < 0) throw pkgbuild_error(0, "Cannot create PKGBUILD evaluator pipe");
+    if (process::pipe_cloexec(descriptors) < 0) throw pkgbuild_error(0, "Cannot create PKGBUILD evaluator pipe");
     const pid_t child = fork();
     if (child < 0) {
         close(descriptors[0]);
@@ -168,25 +181,30 @@ done < <(declare -F)
         if (descriptors[1] != 3) {
             if (dup2(descriptors[1], 3) < 0) _exit(127);
             close(descriptors[1]);
-        }
-        if (chdir(path.parent_path().c_str()) != 0) _exit(127);
+        } else if (fcntl(3, F_SETFD, 0) < 0) _exit(127); // Private metadata channel survives exec.
+        if (chdir(working_directory.c_str()) != 0) _exit(127);
         unsetenv("BASH_ENV");
         unsetenv("ENV");
         execlp("bash", "bash", "--noprofile", "--norc", "-c", script, "pacmkr-eval",
-               path.filename().c_str(), static_cast<char*>(nullptr));
+               filename.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
 
     close(descriptors[1]);
+    process::Child command{child};
+    process::FileDescriptor reader{descriptors[0]};
     std::string output;
     std::array<char, 8192> buffer{};
-    for (ssize_t count; (count = read(descriptors[0], buffer.data(), buffer.size())) > 0;)
+    bool read_failed = false;
+    for (;;) {
+        const auto count = process::read_retry(reader.get(), buffer.data(), buffer.size());
+        if (count <= 0) { read_failed = count < 0; break; }
         output.append(buffer.data(), static_cast<size_t>(count));
-    close(descriptors[0]);
+    }
+    reader.reset();
 
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    const auto exit_status = command.wait();
+    if (read_failed || exit_status.value_or(1) != 0)
         throw pkgbuild_error(0, "Bash evaluation failed: " + path.string());
 
     EvaluatedMetadata result;
@@ -218,10 +236,16 @@ void apply_evaluated(Pkgbuild& pkg, const EvaluatedMetadata& evaluated) {
             target = it->second;
     };
 
-    if (const auto it = evaluated.scalars.find("pkgbase"); it != evaluated.scalars.end())
-        pkg.pkgbase_opt = it->second;
-    if (const auto it = evaluated.scalars.find("epoch"); it != evaluated.scalars.end())
-        pkg.epoch = it->second;
+    auto optional_scalar = [&](const std::string& name, std::optional<std::string>& target) {
+        if (const auto it = evaluated.scalars.find(name); it != evaluated.scalars.end()) {
+            target = it->second.empty() ? std::nullopt : std::optional{it->second};
+            pkg.variables[name] = it->second;
+        }
+    };
+    optional_scalar("pkgbase", pkg.pkgbase_opt);
+    optional_scalar("epoch", pkg.epoch);
+    if (const auto it = evaluated.scalars.find("CARCH"); it != evaluated.scalars.end())
+        pkg.variables["CARCH"] = it->second;
     scalar("pkgver", pkg.pkgver);
     scalar("pkgrel", pkg.pkgrel);
     scalar("pkgdesc", pkg.desc);
@@ -252,13 +276,20 @@ void apply_evaluated(Pkgbuild& pkg, const EvaluatedMetadata& evaluated) {
     array("sha512sums", pkg.sha512sums);
     array("b2sums", pkg.b2sums);
 
-    struct utsname system_info{};
-    if (uname(&system_info) == 0) {
-        const std::string suffix = "_" + std::string(system_info.machine);
+    if (const auto architecture = active_architecture(pkg); !architecture.empty()) {
+        const std::string suffix = "_" + architecture;
         auto append = [&](const std::string& name, std::vector<std::string>& target) {
             if (const auto it = evaluated.arrays.find(name + suffix); it != evaluated.arrays.end())
                 target.insert(target.end(), it->second.begin(), it->second.end());
         };
+        append("depends", pkg.depends);
+        append("makedepends", pkg.makedepends);
+        append("checkdepends", pkg.checkdepends);
+        append("optdepends", pkg.optdepends);
+        append("provides", pkg.provides);
+        append("conflicts", pkg.conflicts);
+        append("replaces", pkg.replaces);
+        append("options", pkg.options);
         append("source", pkg.source);
         append("md5sums", pkg.md5sums);
         append("sha1sums", pkg.sha1sums);
@@ -287,13 +318,15 @@ export CARCH="${CARCH:-$(uname -m)}"
 export startdir="$PWD"
 export srcdir="$2"
 export pkgdir="$PWD/pkg"
-source "$1"
+source "./$1"
 cd "$srcdir"
-pkgver
+pkgver >&3
 )BASH";
 
+    const auto working_directory = path.parent_path();
+    const auto filename = path.filename();
     int descriptors[2];
-    if (pipe(descriptors) < 0) throw pkgbuild_error(0, "Cannot create pkgver evaluator pipe");
+    if (process::pipe_cloexec(descriptors) < 0) throw pkgbuild_error(0, "Cannot create pkgver evaluator pipe");
     const pid_t child = fork();
     if (child < 0) {
         close(descriptors[0]);
@@ -302,31 +335,40 @@ pkgver
     }
     if (child == 0) {
         close(descriptors[0]);
-        if (dup2(descriptors[1], STDOUT_FILENO) < 0) _exit(127);
-        close(descriptors[1]);
-        if (chdir(path.parent_path().c_str()) != 0) _exit(127);
+        if (descriptors[1] != 3) {
+            if (dup2(descriptors[1], 3) < 0) _exit(127);
+            close(descriptors[1]);
+        } else if (fcntl(3, F_SETFD, 0) < 0) _exit(127);
+        if (chdir(working_directory.c_str()) != 0) _exit(127);
         unsetenv("BASH_ENV");
         unsetenv("ENV");
         execlp("bash", "bash", "--noprofile", "--norc", "-c", script, "pacmkr-pkgver",
-               path.filename().c_str(), srcdir.c_str(), static_cast<char*>(nullptr));
+               filename.c_str(), srcdir.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
 
     close(descriptors[1]);
+    process::Child command{child};
+    process::FileDescriptor reader{descriptors[0]};
     std::string output;
     std::array<char, 4096> buffer{};
-    for (ssize_t count; (count = read(descriptors[0], buffer.data(), buffer.size())) > 0;)
+    bool read_failed = false;
+    for (;;) {
+        const auto count = process::read_retry(reader.get(), buffer.data(), buffer.size());
+        if (count <= 0) { read_failed = count < 0; break; }
         output.append(buffer.data(), static_cast<size_t>(count));
-    close(descriptors[0]);
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    }
+    reader.reset();
+    const auto exit_status = command.wait();
+    if (read_failed || exit_status.value_or(1) != 0)
         throw pkgbuild_error(0, "pkgver() failed: " + path.string());
 
-    output = trim(output);
-    if (output.empty() || output.find('/') != std::string::npos ||
+    // Bash command substitution removes trailing newlines, not arbitrary spaces.
+    while (!output.empty() && output.back() == '\n') output.pop_back();
+    if (output.empty() ||
         std::any_of(output.begin(), output.end(), [](unsigned char character) {
-            return std::isspace(character) != 0;
+            return character == 0 || character > 0x7f || character == '/' ||
+                   character == ':' || character == '-' || std::isspace(character) != 0;
         })) {
         throw pkgbuild_error(0, "pkgver() returned an invalid version: " + output);
     }
@@ -343,9 +385,18 @@ Pkgbuild Pkgbuild::parse(const std::filesystem::path& path) {
 
     std::string content((std::istreambuf_iterator<char>(in)),
                          std::istreambuf_iterator<char>());
-    auto parsed = parse_content(content);
+    auto inspected = parse_content(content);
+    Pkgbuild parsed;
+    // Only Bash determines effective metadata. Retain text and custom variables
+    // for inspection without carrying inferred fields past an unset or branch.
+    parsed.raw_content = std::move(inspected.raw_content);
+    parsed.variables = std::move(inspected.variables);
+    for (const auto* name : {"CARCH", "pkgbase", "epoch", "pkgver", "pkgrel",
+                             "pkgdesc", "url", "install", "changelog"})
+        parsed.variables.erase(name);
     parsed.source_path = std::filesystem::absolute(path);
     apply_evaluated(parsed, evaluate_file(parsed.source_path));
+    parsed.functions_evaluated = true;
     return parsed;
 }
 
@@ -444,13 +495,20 @@ Pkgbuild Pkgbuild::parse_content(const std::string& content) {
     pkg.sha1sums = get_vec("sha1sums");
     pkg.validpgpkeys = get_vec("validpgpkeys");
 
-    struct utsname system_info{};
-    if (uname(&system_info) == 0) {
-        const std::string suffix = "_" + std::string(system_info.machine);
+    if (const auto architecture = active_architecture(pkg); !architecture.empty()) {
+        const std::string suffix = "_" + architecture;
         auto append = [&](std::vector<std::string>& target, const std::string& key) {
             auto values = get_vec(key + suffix);
             target.insert(target.end(), values.begin(), values.end());
         };
+        append(pkg.depends, "depends");
+        append(pkg.makedepends, "makedepends");
+        append(pkg.checkdepends, "checkdepends");
+        append(pkg.optdepends, "optdepends");
+        append(pkg.provides, "provides");
+        append(pkg.conflicts, "conflicts");
+        append(pkg.replaces, "replaces");
+        append(pkg.options, "options");
         append(pkg.source, "source");
         append(pkg.md5sums, "md5sums");
         append(pkg.sha1sums, "sha1sums");
@@ -525,6 +583,7 @@ void Pkgbuild::merge_function_metadata(const std::filesystem::path& path) {
 
 bool Pkgbuild::has_function(const std::string& name) const {
     if (std::find(functions.begin(), functions.end(), name) != functions.end()) return true;
+    if (functions_evaluated) return false;
     std::istringstream input(raw_content);
     for (std::string line; std::getline(input, line);) {
         const auto value = trim(line);

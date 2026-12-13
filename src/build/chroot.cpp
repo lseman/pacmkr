@@ -5,6 +5,8 @@
 #include "pacmkr/core/error.h"
 #include "pacmkr/core/optimize.h"
 #include "pacmkr/core/process.h"
+#include "pacmkr/core/atomic_file.h"
+#include "pacmkr/core/file_io.h"
 #include "pacmkr/core/root_config.h"
 #include "pacmkr/core/pacman_config.h"
 #include <json.hpp>
@@ -19,6 +21,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <system_error>
 #include <unistd.h>
 
 namespace pacmkr::build::chroot {
@@ -61,17 +64,27 @@ std::string setting(const std::map<std::string, std::string>& extra, const char*
 void private_text(const fs::path& path, const std::string& text) {
     process::FileDescriptor output{open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)};
     if (output.get() < 0) throw package_error("cannot create chroot configuration: " + path.string());
-    std::size_t written{};
-    while (written < text.size()) {
-        const auto count = write(output.get(), text.data() + written, text.size() - written);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) throw package_error("cannot write chroot configuration");
-        written += static_cast<std::size_t>(count);
+    try {
+        std::size_t written{};
+        while (written < text.size()) {
+            const auto count = write(output.get(), text.data() + written, text.size() - written);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) throw package_error("cannot write chroot configuration");
+            written += static_cast<std::size_t>(count);
+        }
+        if (close(output.release()) != 0) throw package_error("cannot close chroot configuration");
+    } catch (...) {
+        (void)::unlink(path.c_str());
+        throw;
     }
 }
 std::string capture(std::vector<std::string> command) {
+    std::vector<char*> argv;
+    argv.reserve(command.size() + 1);
+    for (auto& argument : command) argv.push_back(argument.data());
+    argv.push_back(nullptr);
     int descriptors[2];
-    if (pipe2(descriptors, O_CLOEXEC) != 0) throw package_error("cannot inspect chroot archive");
+    if (process::pipe_cloexec(descriptors) != 0) throw package_error("cannot inspect chroot archive");
     process::FileDescriptor reader{descriptors[0]}, writer{descriptors[1]};
     const auto pid = fork();
     if (pid < 0) throw package_error("cannot start archive inspection");
@@ -79,9 +92,6 @@ std::string capture(std::vector<std::string> command) {
         reader.reset();
         if (dup2(writer.get(), STDOUT_FILENO) < 0) _exit(127);
         writer.reset();
-        std::vector<char*> argv;
-        for (auto& argument : command) argv.push_back(argument.data());
-        argv.push_back(nullptr);
         execvp(argv.front(), argv.data());
         _exit(127);
     }
@@ -102,29 +112,60 @@ std::string capture(std::vector<std::string> command) {
     if (child.wait().value_or(1) != 0) throw package_error("cannot read chroot archive metadata");
     return result;
 }
+struct StagedOutput {
+    std::string directory, file, signature;
+    explicit StagedOutput(const fs::path& destination) {
+        if (destination.empty() || destination.native().find('\0') != std::string::npos)
+            throw package_error("invalid chroot output destination");
+        directory = (destination.parent_path() / ".pacmkr-stage-XXXXXX").string();
+        if (!mkdtemp(directory.data()))
+            throw std::system_error(errno, std::generic_category(), "cannot stage chroot output");
+        try { file = directory + "/output"; signature = file + ".sig"; }
+        catch (...) { (void)::rmdir(directory.c_str()); throw; }
+    }
+    StagedOutput(const StagedOutput&) = delete;
+    StagedOutput& operator=(const StagedOutput&) = delete;
+    ~StagedOutput() {
+        (void)::unlink(signature.c_str());
+        (void)::unlink(file.c_str());
+        (void)::rmdir(directory.c_str());
+    }
+};
 void sign(const fs::path& path, const cli::Cli& options) {
-    std::vector<std::string> command{"gpg", "--yes", "--detach-sign", "--output", path.string() + ".sig"};
+    const auto signature = path.string() + ".sig";
+    const StagedOutput temporary{signature};
+    std::vector<std::string> command{"gpg", "--yes", "--detach-sign", "--output", temporary.file};
     if (options.noconfirm) command.push_back("--batch");
     if (options.key) { command.push_back("--local-user"); command.push_back(*options.key); }
     command.push_back("--"); command.push_back(path.string());
+    std::vector<char*> argv;
+    argv.reserve(command.size() + 1);
+    for (auto& argument : command) argv.push_back(argument.data());
+    argv.push_back(nullptr);
     const auto pid = fork();
     if (pid < 0) throw package_error("cannot start archive signing");
     if (pid == 0) {
-        std::vector<char*> argv;
-        for (auto& argument : command) argv.push_back(argument.data());
-        argv.push_back(nullptr);
         execvp(argv.front(), argv.data());
         _exit(127);
     }
     process::Child child{pid};
     if (child.wait().value_or(1) != 0) throw package_error("could not sign chroot archive");
+    if (!fs::is_regular_file(temporary.file) || fs::is_symlink(fs::symlink_status(temporary.file)) || fs::file_size(temporary.file) == 0)
+        throw package_error("missing or unsafe chroot signature");
+    fs::rename(temporary.file, signature);
 }
-void copy_archive(const fs::path& source, const fs::path& destination) {
-    auto temporary = destination;
-    temporary += ".pacmkr-tmp-" + std::to_string(getpid());
-    struct Cleanup { fs::path path; ~Cleanup() { std::error_code error; fs::remove(path, error); } } cleanup{temporary};
-    fs::copy_file(source, temporary, fs::copy_options::overwrite_existing);
-    fs::rename(temporary, destination);
+void publish_archive(const fs::path& source, const fs::path& destination, const cli::Cli& options) {
+    const StagedOutput temporary{destination};
+    fs::copy_file(source, temporary.file);
+    const bool signed_archive = options.sign && !options.nosign;
+    if (signed_archive) sign(temporary.file, options);
+    fs::rename(temporary.file, destination);
+    if (signed_archive) fs::rename(temporary.signature, destination.string() + ".sig");
+    else {
+        std::error_code error;
+        fs::remove(destination.string() + ".sig", error);
+        if (error) throw package_error("cannot invalidate an old archive signature");
+    }
 }
 json entry(const fs::path& path) {
     if (!fs::is_regular_file(path) || fs::is_symlink(fs::symlink_status(path)))
@@ -172,7 +213,7 @@ Invocation prepare(const cli::Cli& options, const config::Config& config, const 
     result.manifest = options.chroot_manifest;
     result.products = log / "chroot-products";
     if (!fs::create_directory(result.products)) throw package_error("chroot output directory is not fresh");
-    result.destination = fs::absolute(original.parent_path() / setting(extra, "PKGDEST", config.pkgdest.string())).lexically_normal();
+    result.destination = fs::weakly_canonical(fs::absolute(original.parent_path() / setting(extra, "PKGDEST", config.pkgdest.string())));
     fs::create_directories(result.destination);
     fs::create_directories(log / "chroot-logs");
     fs::create_directories(log / "chroot-sources");
@@ -229,8 +270,8 @@ Invocation prepare(const cli::Cli& options, const config::Config& config, const 
     result.environment = {{"PKGDEST", result.products.string()}, {"LOGDEST", (log / "chroot-logs").string()},
         {"SRCPKGDEST", (log / "source-packages").string()}, {"MAKEFLAGS", makeflags},
         {"PACKAGER", setting(extra, "PACKAGER", config.packager)},
-        {"SRCDEST", fs::absolute(original.parent_path() / setting(extra, "SRCDEST",
-            (log.parent_path().parent_path() / "chroot-sources" / sha256_text(original.string())).string())).lexically_normal().string()}};
+        {"SRCDEST", fs::weakly_canonical(fs::absolute(original.parent_path() / setting(extra, "SRCDEST",
+            (log.parent_path().parent_path() / "chroot-sources" / sha256_text(original.string())).string()))).string()}};
     fs::create_directories(result.environment.at("SRCDEST"));
     result.command = {"makechrootpkg", "-c", "-T", "-r", fs::canonical(options.chroot).string(), "-l",
         "pacmkr-" + std::to_string(getuid()) + '-' + sha256_text(original.string()).substr(0, 16),
@@ -264,50 +305,55 @@ void publish(const Invocation& invocation, const cli::Cli& options) {
     std::sort(products.begin(), products.end());
     if (products.empty()) throw package_error("devtools produced no package archives");
     std::set<std::string> found;
-    json entries = json::array();
+    // Validate the complete output set before replacing any existing archive
+    // or invalidating a signature from the previous successful build.
     for (const auto& path : products) {
         std::map<std::string, std::string> metadata;
         std::istringstream lines(capture({"bsdtar", "-xOf", path.string(), ".PKGINFO"}));
         for (std::string line; std::getline(lines, line);) {
+            if (line.find('\0') != std::string::npos) throw package_error("NUL byte in devtools package metadata");
             const auto separator = line.find(" = ");
-            if (separator != std::string::npos) metadata[line.substr(0, separator)] = line.substr(separator + 3);
+            if (separator != std::string::npos) {
+                const auto key = line.substr(0, separator);
+                if ((key == "pkgname" || key == "pkgbase" || key == "pkgver" || key == "arch") && metadata.contains(key))
+                    throw package_error("duplicate identity field in devtools output: " + key);
+                metadata[key] = line.substr(separator + 3);
+            }
         }
         const auto name = metadata["pkgname"];
         if ((std::find(invocation.names.begin(), invocation.names.end(), name) == invocation.names.end() && name != invocation.base + "-debug") ||
             metadata["pkgver"].empty() || (!metadata["pkgbase"].empty() && metadata["pkgbase"] != invocation.base) || !found.insert(name).second)
             throw package_error("devtools output does not match the requested package base");
-        const auto destination = invocation.destination / path.filename();
-        copy_archive(path, destination);
-        if (options.sign && !options.nosign) sign(destination, options);
-        else {
-            std::error_code error;
-            fs::remove(destination.string() + ".sig", error);
-            if (error) throw package_error("cannot invalidate an old archive signature");
-        }
-        entries.push_back(entry(destination));
     }
     for (const auto& name : invocation.names)
         if (!found.contains(name)) throw package_error("missing devtools output for " + name);
+    json entries = json::array();
+    for (const auto& path : products) {
+        const auto destination = invocation.destination / path.filename();
+        publish_archive(path, destination, options);
+        entries.push_back(entry(destination));
+    }
     const auto data = json{{"format", 1}, {"root", fs::canonical(options.chroot).string()},
         {"recipe", invocation.recipe.string()}, {"archives", entries}};
-    fs::create_directories(invocation.manifest.parent_path());
-    auto temporary = invocation.manifest; temporary += ".tmp-" + std::to_string(getpid());
-    private_text(temporary, data.dump());
-    fs::rename(temporary, invocation.manifest);
+    try { atomic_file::write_private(invocation.manifest, data.dump()); }
+    catch (const std::exception& error) {
+        throw package_error("cannot write chroot result manifest: " + std::string(error.what()));
+    }
 }
 
 std::vector<std::string> archives(const cli::Cli& options, const fs::path& recipe) {
-    if (options.chroot_manifest.empty() || fs::file_size(options.chroot_manifest) > 1024 * 1024)
-        throw package_error("missing or oversized chroot result manifest");
-    std::ifstream input(options.chroot_manifest);
-    const auto data = json::parse(input);
+    const auto input = file_io::read_regular_file(options.chroot_manifest, 1024 * 1024);
+    if (!input) throw package_error("cannot read complete chroot result manifest");
+    const auto data = json::parse(*input);
     if (data.at("format") != 1 || data.at("root") != fs::canonical(options.chroot).string() ||
         data.at("recipe") != fs::canonical(recipe).string() || !data.at("archives").is_array() || data.at("archives").empty())
         throw package_error("chroot result does not match the build request");
     std::vector<std::string> result;
+    std::set<fs::path> seen;
     for (const auto& item : data.at("archives")) {
         const fs::path path = item.at("path").get<std::string>();
         if (entry(path) != item) throw package_error("chroot archive or signature changed");
+        if (!seen.insert(fs::canonical(path)).second) throw package_error("duplicate archive in chroot result manifest");
         result.push_back(path.string());
     }
     return result;

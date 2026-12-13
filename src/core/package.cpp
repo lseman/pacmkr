@@ -1,6 +1,8 @@
 #include "pacmkr/core/package.h"
 #include "pacmkr/build/pkgbuild.h"
 #include "pacmkr/core/error.h"
+#include "pacmkr/core/process.h"
+#include "pacmkr/core/checksum.h"
 
 #include <fstream>
 #include <filesystem>
@@ -30,8 +32,12 @@ uint64_t calc_dir_size(const std::filesystem::path& path) {
 
 int run_process(const std::vector<std::string>& arguments, std::string* output = nullptr) {
     if (arguments.empty()) return 127;
+    std::vector<char*> argv;
+    argv.reserve(arguments.size() + 1);
+    for (const auto& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
+    argv.push_back(nullptr);
     int descriptors[2]{-1, -1};
-    if (output && pipe(descriptors) < 0) return 127;
+    if (output && process::pipe_cloexec(descriptors) < 0) return 127;
     const pid_t child = fork();
     if (child < 0) {
         if (output) { close(descriptors[0]); close(descriptors[1]); }
@@ -43,24 +49,23 @@ int run_process(const std::vector<std::string>& arguments, std::string* output =
             if (dup2(descriptors[1], STDOUT_FILENO) < 0) _exit(127);
             close(descriptors[1]);
         }
-        std::vector<char*> argv;
-        argv.reserve(arguments.size() + 1);
-        for (const auto& argument : arguments)
-            argv.push_back(const_cast<char*>(argument.c_str()));
-        argv.push_back(nullptr);
         execvp(argv.front(), argv.data());
         _exit(127);
     }
+    process::Child command{child};
+    bool read_failed = false;
     if (output) {
         close(descriptors[1]);
+        process::FileDescriptor reader{descriptors[0]};
         std::array<char, 4096> buffer{};
-        for (ssize_t count; (count = read(descriptors[0], buffer.data(), buffer.size())) > 0;)
+        for (;;) {
+            const auto count = process::read_retry(reader.get(), buffer.data(), buffer.size());
+            if (count <= 0) { read_failed = count < 0; break; }
             output->append(buffer.data(), static_cast<size_t>(count));
-        close(descriptors[0]);
+        }
     }
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+    const auto status = command.wait().value_or(127);
+    return read_failed && status == 0 ? 127 : status;
 }
 
 int run_packaging_script(const char* script, const std::filesystem::path& pkgdir,
@@ -81,14 +86,6 @@ int run_packaging_script(const char* script, const std::filesystem::path& pkgdir
     return run_process(command);
 }
 
-std::string sha256_file(const std::filesystem::path& path) {
-    std::string output;
-    if (path.empty() || run_process({"sha256sum", "--", path.string()}, &output) != 0)
-        throw package_error("Cannot hash PKGBUILD: " + path.string());
-    const auto separator = output.find_first_of(" \t\r\n");
-    if (separator == std::string::npos) throw package_error("Invalid sha256sum output");
-    return output.substr(0, separator);
-}
 
 std::string escape_pkginfo(const std::string& s) {
     std::string result;
@@ -148,6 +145,7 @@ void Package::write_pkginfo(const pkgbuild::Pkgbuild& pb,
     for (auto& b : pb.backup)     out << "backup = " << b << "\n";
 
     out.close();
+    if (!out) throw package_error("Cannot finish writing .PKGINFO");
 }
 
 void Package::write_buildinfo(const pkgbuild::Pkgbuild& pb,
@@ -158,6 +156,7 @@ void Package::write_buildinfo(const pkgbuild::Pkgbuild& pb,
                               const std::vector<std::string>& buildenv,
                               const std::vector<std::string>& options,
                               const std::vector<std::string>& installed) const {
+    const auto recipe_checksum = checksum::sha256_file(pb.source_path);
     std::ofstream out(pkgdir / ".BUILDINFO");
     if (!out) throw package_error("Cannot write .BUILDINFO");
     const auto package_base = pb.pkgbase_opt.has_value()
@@ -167,7 +166,7 @@ void Package::write_buildinfo(const pkgbuild::Pkgbuild& pb,
         << "pkgbase = " << package_base << "\n"
         << "pkgver = " << version << "\n"
         << "pkgarch = " << arch << "\n"
-        << "pkgbuild_sha256sum = " << sha256_file(pb.source_path) << "\n"
+        << "pkgbuild_sha256sum = " << recipe_checksum << "\n"
         << "packager = " << escape_pkginfo(packager) << "\n"
         << "builddate = " << builddate << "\n"
         << "builddir = " << builddir.string() << "\n"
@@ -177,6 +176,8 @@ void Package::write_buildinfo(const pkgbuild::Pkgbuild& pb,
     for (const auto& value : buildenv) out << "buildenv = " << value << "\n";
     for (const auto& value : options) out << "options = " << value << "\n";
     for (const auto& value : installed) out << "installed = " << value << "\n";
+    out.close();
+    if (!out) throw package_error("Cannot finish writing .BUILDINFO");
 }
 
 void Package::create_archive(const std::filesystem::path& pkgdir,

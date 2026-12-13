@@ -39,6 +39,7 @@ public:
     std::vector<RankedResult> search(std::string_view query, unsigned int limit = 10) const;
     /// Portable binary cache with a corpus fingerprint and corruption checksum.
     /// Stale, old-format or malformed data is ignored. Writes are atomic.
+    /// Saved cache files are user-private; failed writes preserve the old cache.
     bool save(const std::filesystem::path& path, std::uint64_t fingerprint) const;
     static std::optional<Index> load(const std::filesystem::path& path, std::uint64_t fingerprint);
     /// Load without knowing the fingerprint yet; returns the stored one so

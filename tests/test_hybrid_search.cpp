@@ -109,6 +109,25 @@ int main() {
     const auto editors = hybrid_search::search("editor", 2);
     assert(editors.size() == 2 && editors[0].name == "editor-bin");
 
+    // Explicit metric sorts reach beyond the relevance candidate window.
+    repositories.clear();
+    aur[0].numvotes = 3000;
+    aur[0].popularity = 0.1;
+    aur[0].last_modified = 1;
+    aur[0].outofdate_ts = 9999;
+    aur[1].last_modified = 100;
+    assert(hybrid_search::search("editor", 1, SearchOrder::Votes).front().name == aur[0].name);
+    assert(last_limit == std::numeric_limits<unsigned int>::max());
+    assert(hybrid_search::search("editor", 1, SearchOrder::Popular).front().name == aur[1].name);
+    assert(hybrid_search::search("editor", 1, SearchOrder::Updated).front().name == aur[1].name);
+    auto literal = aur[1];
+    literal.name = "editor";
+    literal.numvotes = 0;
+    literal.popularity = 0;
+    literal.last_modified = 0;
+    aur.push_back(literal);
+    assert(hybrid_search::search("editor", 1, SearchOrder::Votes).front().name == "editor");
+
     // An exact provides match finds implementations; a package named so wins.
     aur.clear();
     added.name = "openjdk";

@@ -9,7 +9,61 @@
 #include <filesystem>
 #include <fstream>
 #include <unistd.h>
+#include <sys/wait.h>
+#include <sys/stat.h>
+#include <cerrno>
+#include <cstdlib>
 #include "pacmkr/build/pkgbuild.h"
+#include "pacmkr/core/error.h"
+
+namespace {
+enum class CaptureReadFault { None, Interrupted, ErrorAfterData };
+CaptureReadFault capture_read_fault{};
+pid_t capture_fault_owner{};
+bool capture_saw_data{}, capture_wait_fault{};
+
+struct CaptureFailure {
+    explicit CaptureFailure(CaptureReadFault read_fault, bool wait_fault = false) {
+        assert(capture_fault_owner == 0);
+        capture_fault_owner = getpid();
+        capture_read_fault = read_fault;
+        capture_saw_data = false;
+        capture_wait_fault = wait_fault;
+    }
+    ~CaptureFailure() {
+        capture_fault_owner = 0;
+        capture_read_fault = CaptureReadFault::None;
+        capture_wait_fault = false;
+    }
+};
+}
+
+// Linker wrappers inject errors only into the owning test process's capture
+// pipes. Child commands and C++ file reads retain their real syscall behavior.
+extern "C" ssize_t __real_read(int, void*, size_t);
+extern "C" pid_t __real_waitpid(pid_t, int*, int);
+extern "C" ssize_t __wrap_read(int descriptor, void* buffer, size_t size) {
+    struct stat status{};
+    const bool eligible = capture_read_fault != CaptureReadFault::None && getpid() == capture_fault_owner &&
+        descriptor > STDERR_FILENO && fstat(descriptor, &status) == 0 && S_ISFIFO(status.st_mode);
+    if (eligible && (capture_read_fault == CaptureReadFault::Interrupted || capture_saw_data)) {
+        errno = capture_read_fault == CaptureReadFault::Interrupted ? EINTR : EIO;
+        capture_read_fault = CaptureReadFault::None;
+        return -1;
+    }
+    const auto count = __real_read(descriptor, buffer, size);
+    if (eligible && count > 0) capture_saw_data = true;
+    return count;
+}
+extern "C" pid_t __wrap_waitpid(pid_t child, int* status, int options) {
+    const auto result = __real_waitpid(child, status, options);
+    if (capture_wait_fault && getpid() == capture_fault_owner && result == child) {
+        capture_wait_fault = false;
+        errno = ECHILD; // Already reaped: the caller cannot trust an exit status.
+        return -1;
+    }
+    return result;
+}
 
 // Inline PKGBUILD parser for testing (mirrors pkgbuild.cpp)
 
@@ -328,6 +382,53 @@ pkgver() { printf '5.7.r3.gabc123'; }
     epoched.epoch = "2";
     assert(epoched.version() == "2:5.7.r3.gabc123-2");
     assert(epoched.full_version() == "runtime-2:5.7.r3.gabc123-2");
+    // Exercise both evaluators' private FD 3 channels when any combination
+    // of caller standard streams is closed.
+    for (int mask = 1; mask < 8; ++mask) {
+        const auto child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            for (int descriptor = 0; descriptor <= STDERR_FILENO; ++descriptor)
+                if (mask & (1 << descriptor)) close(descriptor);
+            auto captured = pacmkr::pkgbuild::Pkgbuild::parse(path);
+            assert(captured.pkgname == parsed.pkgname && captured.source == parsed.source);
+            captured.update_version(directory / "src");
+            assert(captured.pkgver == versioned.pkgver);
+            _exit(0);
+        }
+        int status{};
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    {
+        CaptureFailure fault{CaptureReadFault::Interrupted};
+        const auto interrupted = pacmkr::pkgbuild::Pkgbuild::parse(path);
+        assert(capture_read_fault == CaptureReadFault::None);
+        assert(interrupted.pkgname == parsed.pkgname && interrupted.source == parsed.source);
+    }
+    {
+        auto interrupted = parsed;
+        CaptureFailure fault{CaptureReadFault::Interrupted};
+        interrupted.update_version(directory / "src");
+        assert(capture_read_fault == CaptureReadFault::None && interrupted.pkgver == versioned.pkgver);
+    }
+    for (const auto mode : {CaptureReadFault::ErrorAfterData, CaptureReadFault::None}) {
+        {
+            CaptureFailure fault{mode, mode == CaptureReadFault::None};
+            bool rejected = false;
+            try { (void)pacmkr::pkgbuild::Pkgbuild::parse(path); }
+            catch (const pacmkr::pkgbuild_error&) { rejected = true; }
+            assert(rejected && capture_read_fault == CaptureReadFault::None && !capture_wait_fault);
+        }
+        {
+            auto failed = parsed;
+            CaptureFailure fault{mode, mode == CaptureReadFault::None};
+            bool rejected = false;
+            try { failed.update_version(directory / "src"); }
+            catch (const pacmkr::pkgbuild_error&) { rejected = true; }
+            assert(rejected && capture_read_fault == CaptureReadFault::None && !capture_wait_fault);
+            assert(failed.pkgver == parsed.pkgver);
+        }
+    }
 
     const auto metadata_path = directory / "package-metadata";
     {
@@ -353,7 +454,319 @@ pkgver() { printf '5.7.r3.gabc123'; }
             std::vector<std::string>{"runtime=5.7.r3.gabc123"}));
     assert((versioned.pkgname == std::vector<std::string>{"runtime", "runtime-docs"}));
 
+    const auto encoded_fields = [](std::initializer_list<std::string_view> fields) {
+        std::string data;
+        for (const auto field : fields) { data.append(field); data.push_back('\0'); }
+        return data;
+    };
+    const auto prefix = encoded_fields({"S", "pkgdesc", "updated description"});
+    const auto following = encoded_fields({"A", "depends", "new-runtime>=1"});
+    for (std::size_t length = 1; length < following.size(); ++length) {
+        const auto truncated = prefix + following.substr(0, length);
+        std::ofstream(metadata_path, std::ios::binary).write(truncated.data(), static_cast<std::streamsize>(truncated.size()));
+        auto unchanged = versioned;
+        bool rejected = false;
+        try { unchanged.merge_function_metadata(metadata_path); }
+        catch (const pacmkr::pkgbuild_error&) { rejected = true; }
+        assert(rejected);
+        assert(unchanged.desc == versioned.desc && unchanged.depends == versioned.depends &&
+               unchanged.pkgname == versioned.pkgname && unchanged.variables == versioned.variables);
+    }
+    for (const bool complete_record : {false, true}) {
+        const auto valid = prefix + (complete_record ? following : std::string{});
+        std::ofstream(metadata_path, std::ios::binary).write(valid.data(), static_cast<std::streamsize>(valid.size()));
+        auto accepted = versioned;
+        accepted.merge_function_metadata(metadata_path);
+        assert(accepted.desc == "updated description");
+        assert(accepted.depends == (complete_record ? std::vector<std::string>{"new-runtime>=1"} : versioned.depends));
+    }
+
     std::filesystem::remove_all(directory);
+}
+
+void test_recipe_path_selection() {
+    const auto child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        const auto directory = std::filesystem::temp_directory_path() /
+            ("pacmkr-recipe-path-" + std::to_string(getpid()));
+        const auto shadow_directory = directory / "shadow";
+        std::filesystem::create_directories(shadow_directory);
+        std::filesystem::create_directories(directory / "src");
+        const auto marker = directory / "shadow-was-sourced";
+        const auto* old_path = std::getenv("PATH");
+        const auto search_path = shadow_directory.string() + ":" + (old_path ? old_path : "/usr/bin:/bin");
+        assert(setenv("PATH", search_path.c_str(), 1) == 0);
+        for (const auto* filename : {"PKGBUILD", "-recipe", "recipe with spaces"}) {
+            const auto path = directory / filename;
+            std::ofstream(path) << "pkgname=(intended)\npkgver=1\npkgrel=2\n"
+                                   "pkgver() { printf '4.2'; }\n";
+            std::ofstream(shadow_directory / filename)
+                << "printf shadow > \"$startdir/shadow-was-sourced\"\n"
+                   "pkgname=(shadow)\npkgver=9\npkgrel=9\n"
+                   "pkgver() { printf '9.9'; }\n";
+            auto metadata = pacmkr::pkgbuild::Pkgbuild::parse(path);
+            assert(!std::filesystem::exists(marker));
+            assert(metadata.pkgbase() == "intended" && metadata.version() == "1-2");
+            assert(metadata.source_path == path);
+            metadata.update_version(directory / "src");
+            assert(!std::filesystem::exists(marker));
+            assert(metadata.version() == "4.2-2");
+        }
+        std::filesystem::remove_all(directory);
+        _exit(0);
+    }
+    int status{};
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+void test_pkgver_output_validation() {
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("pacmkr-pkgver-validation-" + std::to_string(getpid()));
+    std::filesystem::create_directories(directory / "src");
+    const auto path = directory / "PKGBUILD";
+    const std::vector<std::pair<std::string, std::optional<std::string>>> cases = {
+        {"1.2.r3.gabc123", "1.2.r3.gabc123"},
+        {"2+git_4~rc1\n\n", "2+git_4~rc1"},
+        {"", std::nullopt}, {"\n\n", std::nullopt},
+        {"1:2", std::nullopt}, {"1-2", std::nullopt}, {"1/2", std::nullopt},
+        {" 1", std::nullopt}, {"1 ", std::nullopt}, {"1 2", std::nullopt},
+        {"\t1", std::nullopt}, {"1\r\n", std::nullopt}, {"1\v", std::nullopt},
+        {"1\f", std::nullopt}, {"1\n2", std::nullopt},
+        {std::string("1\xc3\xa9"), std::nullopt},
+        {std::string("1\xff"), std::nullopt},
+        {std::string("1\0hidden", 8), std::nullopt}
+    };
+    for (const auto& [output, expected] : cases) {
+        std::string encoded;
+        constexpr char hex[] = "0123456789abcdef";
+        for (const unsigned char byte : output) {
+            encoded += "\\x";
+            encoded += hex[byte >> 4];
+            encoded += hex[byte & 15];
+        }
+        std::ofstream(path) << "pkgname=(version-validation)\npkgver=1.0\npkgrel=1\n"
+                              "pkgver() { printf '%b' '" << encoded << "'; }\n";
+        auto metadata = pacmkr::pkgbuild::Pkgbuild::parse(path);
+        bool rejected = false;
+        try { metadata.update_version(directory / "src"); }
+        catch (const pacmkr::pkgbuild_error&) { rejected = true; }
+        assert(rejected == !expected.has_value());
+        assert(metadata.pkgver == expected.value_or("1.0"));
+        assert(metadata.variables.at("pkgver") == metadata.pkgver);
+    }
+    // Source-time stdout belongs to the caller, not to the version result.
+    // A numeric prefix previously produced a different but syntactically valid
+    // version, while ordinary diagnostic text caused validation to fail.
+    for (const auto* logging : {"printf '9.9'", "printf 'source diagnostic\\n'"}) {
+        std::ofstream(path) << "pkgname=(version-validation)\npkgver=1.0\npkgrel=1\n"
+                            << logging << "\npkgver() { printf '3.4'; }\n";
+        auto metadata = pacmkr::pkgbuild::Pkgbuild::parse(path);
+        metadata.update_version(directory / "src");
+        assert(metadata.pkgver == "3.4" && metadata.variables.at("pkgver") == "3.4");
+    }
+    std::filesystem::remove_all(directory);
+}
+
+void test_evaluated_scalar_presence() {
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("pacmkr-scalar-presence-" + std::to_string(getpid()));
+    std::filesystem::create_directories(directory);
+    const auto path = directory / "PKGBUILD";
+    const std::string content = R"PKGBUILD(
+pkgname=(actual-name)
+pkgver=1
+pkgrel=2
+_custom=inspection-value
+pkgbase=stale-base
+epoch=8
+pkgdesc=stale-description
+url=https://stale.example
+install=stale.install
+changelog=stale.changelog
+unset pkgbase epoch pkgdesc url install changelog
+)PKGBUILD";
+    std::ofstream(path) << content;
+    const auto evaluated = pacmkr::pkgbuild::Pkgbuild::parse(path);
+    assert(evaluated.pkgbase() == "actual-name");
+    assert(!evaluated.pkgbase_opt && !evaluated.epoch);
+    assert(evaluated.version() == "1-2");
+    assert(evaluated.desc.empty() && evaluated.url.empty() &&
+           evaluated.install.empty() && evaluated.changelog.empty());
+    for (const auto* name : {"pkgbase", "epoch", "pkgdesc", "url", "install", "changelog"})
+        assert(!evaluated.variables.contains(name));
+    assert(evaluated.variables.at("_custom") == "inspection-value");
+    assert(evaluated.raw_content == content);
+    // Empty optional scalars have the same fallback as omitted ones.
+    std::ofstream(path) << content << "pkgbase=''\nepoch=''\n";
+    const auto empty = pacmkr::pkgbuild::Pkgbuild::parse(path);
+    assert(empty.pkgbase() == "actual-name" && !empty.pkgbase_opt && !empty.epoch);
+    assert(empty.version() == "1-2");
+    // Both typed fields and the variable view must reflect executed assignments.
+    std::ofstream(path) << content << "pkgbase=\"$(printf evaluated-base)\"\nepoch=$((2 + 1))\n";
+    const auto assigned = pacmkr::pkgbuild::Pkgbuild::parse(path);
+    assert(assigned.pkgbase() == "evaluated-base" && assigned.version() == "3:1-2");
+    assert(assigned.variables.at("pkgbase") == "evaluated-base");
+    assert(assigned.variables.at("epoch") == "3");
+    std::filesystem::remove_all(directory);
+}
+
+void test_evaluated_function_presence() {
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("pacmkr-function-presence-" + std::to_string(getpid()));
+    std::filesystem::create_directories(directory);
+    const auto path = directory / "PKGBUILD";
+    const std::string content = R"PKGBUILD(
+pkgname=(static-version)
+pkgver=1
+pkgrel=2
+if false; then
+pkgver() { printf 'must-not-run'; }
+package_ghost() { :; }
+fi
+prepare() { :; }
+unset -f prepare
+build() { :; }
+package() { :; }
+eval 'check() { :; }'
+custom_helper() { :; }
+)PKGBUILD";
+    // Inspection remains nonexecuting and can only infer textual functions.
+    const auto inspected = pacmkr::pkgbuild::Pkgbuild::parse_content(content);
+    assert(inspected.has_function("pkgver"));
+    std::ofstream(path) << content;
+    auto evaluated = pacmkr::pkgbuild::Pkgbuild::parse(path);
+    assert(!evaluated.has_function("pkgver"));
+    assert(!evaluated.has_function("prepare"));
+    assert(!evaluated.has_function("package_ghost"));
+    assert(evaluated.has_function("build"));
+    assert(evaluated.has_function("package"));
+    assert(evaluated.has_function("check"));
+    assert(evaluated.has_function("custom_helper"));
+    assert(!evaluated.has_function("emit_scalar"));
+    assert(!evaluated.has_function("emit_array"));
+    assert(evaluated.packages.empty());
+    // A static-version recipe must not run a nonexistent pkgver or require srcdir.
+    evaluated.update_version(directory / "absent-srcdir");
+    assert(evaluated.version() == "1-2");
+    auto copied = evaluated;
+    assert(!copied.has_function("pkgver"));
+    // An empty evaluated list is authoritative too.
+    std::ofstream(path) << "pkgname=(static-version)\npkgver=1\npkgrel=2\n"
+                              "pkgver() { :; }\nunset -f pkgver\n";
+    auto no_functions = pacmkr::pkgbuild::Pkgbuild::parse(path);
+    assert(no_functions.functions.empty());
+    assert(!no_functions.has_function("pkgver"));
+    no_functions.update_version(directory / "absent-srcdir");
+    assert(no_functions.version() == "1-2");
+    // Recipes may customize field splitting; function discovery must not use it.
+    for (const auto* separator : {":", "$'\\n'", "''"}) {
+        std::ofstream(path) << "pkgname=(custom-ifs)\npkgver=1\npkgrel=2\nIFS="
+                            << separator << "\npkgver() { printf '3.4'; }\n"
+                                            "package_custom-ifs() { :; }\n";
+        auto custom_ifs = pacmkr::pkgbuild::Pkgbuild::parse(path);
+        assert(custom_ifs.has_function("pkgver"));
+        assert(custom_ifs.has_function("package_custom-ifs"));
+        assert(custom_ifs.packages.size() == 1 && custom_ifs.packages[0].name == "custom-ifs");
+        custom_ifs.update_version(directory);
+        assert(custom_ifs.version() == "3.4-2");
+    }
+    std::filesystem::remove_all(directory);
+}
+
+void test_active_architecture_sources() {
+    // Isolate CARCH changes from the rest of the suite and the caller.
+    const auto child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        assert(setenv("CARCH", "pacmkr_env_arch", 1) == 0);
+        const auto directory = std::filesystem::temp_directory_path() /
+            ("pacmkr-architecture-test-" + std::to_string(getpid()));
+        std::filesystem::create_directories(directory);
+        const auto path = directory / "PKGBUILD";
+        const std::vector<std::string> checksums = {
+            "md5sums", "sha1sums", "sha224sums", "sha256sums",
+            "sha384sums", "sha512sums", "b2sums"};
+        const std::vector<std::string> dependency_fields = {
+            "depends", "makedepends", "checkdepends", "optdepends",
+            "provides", "conflicts", "replaces"};
+        auto verify = [](const pacmkr::pkgbuild::Pkgbuild& pkg, const std::string& arch, bool common = true) {
+            auto expected = [common](const std::string& base, const std::string& active) {
+                return common ? std::vector<std::string>{base, active} : std::vector<std::string>{active};
+            };
+            assert(pkg.source == expected("common", arch));
+            for (const auto* values : {&pkg.depends, &pkg.makedepends, &pkg.checkdepends,
+                                      &pkg.optdepends, &pkg.provides, &pkg.conflicts,
+                                      &pkg.replaces})
+                assert(*values == expected("common-dependency", arch + "-dependency"));
+            assert(pkg.options == expected("strip", "!debug"));
+            for (const auto* sums : {&pkg.md5sums, &pkg.sha1sums, &pkg.sha224sums,
+                                    &pkg.sha256sums, &pkg.sha384sums, &pkg.sha512sums,
+                                    &pkg.b2sums})
+                assert(*sums == expected("common-sum", arch + "-sum"));
+        };
+        std::string recipe = "pkgname=(architecture-test)\npkgver=1\npkgrel=1\nsource=(common)\n";
+        for (const auto& arch : {"pacmkr_env_arch", "pacmkr_recipe_arch", "pacmkr_unused_arch"}) {
+            recipe += "source_" + std::string(arch) + "=('" + arch + "')\n";
+            for (const auto& sums : checksums)
+                recipe += sums + "_" + arch + "=('" + arch + "-sum')\n";
+            for (const auto& field : dependency_fields)
+                recipe += field + "_" + arch + "=('" + arch + "-dependency')\n";
+            recipe += "options_" + std::string(arch) + "=('!debug')\n";
+        }
+        for (const auto& sums : checksums) recipe += sums + "=(common-sum)\n";
+        for (const auto& field : dependency_fields)
+            recipe += field + "=(common-dependency)\n";
+        recipe += "options=(strip)\n";
+        for (const bool override_arch : {false, true}) {
+            const auto content = recipe + (override_arch ? "CARCH='pacmkr_recipe_arch'\n" : "");
+            const std::string expected = override_arch ? "pacmkr_recipe_arch" : "pacmkr_env_arch";
+            verify(pacmkr::pkgbuild::Pkgbuild::parse_content(content), expected);
+            std::ofstream(path) << content;
+            auto evaluated = pacmkr::pkgbuild::Pkgbuild::parse(path);
+            verify(evaluated, expected);
+            assert(evaluated.variables.at("CARCH") == expected);
+            // Function metadata retains the evaluated architecture even if the
+            // caller's environment subsequently changes.
+            assert(setenv("CARCH", "pacmkr_unused_arch", 1) == 0);
+            const auto metadata = directory / "metadata";
+            {
+                std::ofstream output(metadata, std::ios::binary);
+                for (const auto& field : {"Z", "source", "", "A", "source", "common",
+                                          "Z", "source_pacmkr_env_arch", "",
+                                          "A", "source_pacmkr_env_arch", "pacmkr_env_arch",
+                                          "Z", "source_pacmkr_recipe_arch", "",
+                                          "A", "source_pacmkr_recipe_arch", "pacmkr_recipe_arch"})
+                    output << field << '\0';
+            }
+            evaluated.merge_function_metadata(metadata);
+            assert((evaluated.source == std::vector<std::string>{"common", expected}));
+            assert(setenv("CARCH", "pacmkr_env_arch", 1) == 0);
+        }
+        // The evaluated value must win over an unevaluated shell expression.
+        std::ofstream(path) << recipe << "CARCH=\"$(printf pacmkr_recipe_arch)\"\n";
+        verify(pacmkr::pkgbuild::Pkgbuild::parse(path), "pacmkr_recipe_arch");
+        // Without common arrays the initial content parse already contains
+        // architecture entries; evaluated arrays must replace that snapshot.
+        std::istringstream lines(recipe);
+        std::string arch_only, line;
+        while (std::getline(lines, line)) {
+            if (line.starts_with("source=(") || line.starts_with("options=(")) continue;
+            bool common = false;
+            for (const auto& name : checksums)
+                common = common || line.starts_with(name + "=(");
+            for (const auto& name : dependency_fields)
+                common = common || line.starts_with(name + "=(");
+            if (!common) arch_only += line + "\n";
+        }
+        verify(pacmkr::pkgbuild::Pkgbuild::parse_content(arch_only), "pacmkr_env_arch", false);
+        std::ofstream(path) << arch_only;
+        verify(pacmkr::pkgbuild::Pkgbuild::parse(path), "pacmkr_env_arch", false);
+        std::filesystem::remove_all(directory);
+        _exit(0);
+    }
+    int status{};
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 int main() {
@@ -364,6 +777,11 @@ int main() {
     test_pkgbase_from_pkgname();
     test_real_parser_multiline_and_functions();
     test_file_parser_uses_bash_semantics();
+    test_active_architecture_sources();
+    test_evaluated_function_presence();
+    test_evaluated_scalar_presence();
+    test_pkgver_output_validation();
+    test_recipe_path_selection();
     std::cout << "All pkgbuild tests passed.\n";
     return 0;
 }

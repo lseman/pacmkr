@@ -4,6 +4,8 @@
 #include <httplib.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <limits>
 #include <charconv>
 #include <cstdlib>
 #include <memory>
@@ -13,12 +15,79 @@
 namespace pacmkr::aur_rpc {
 namespace {
 
+// The vendored client passes socket timeouts to poll() as signed int
+// milliseconds. Larger durations can wrap into an unbounded negative wait.
+constexpr auto kMaximumTimeout = std::chrono::milliseconds(std::numeric_limits<int>::max());
+
+void validate_request_limits(const Options& options) {
+    if (options.attempts == 0 || options.attempts > 5 || options.timeout.count() <= 0 ||
+        options.timeout > kMaximumTimeout)
+        throw source_error("invalid AUR request retry/timeout limits");
+}
+
+// Validate consumed optional fields too: search objects can overwrite richer
+// cached info objects, and a single bad type must not poison that shared cache.
+void validate_metadata_impl(const nlohmann::json& package) {
+    if (!package.is_object()) throw source_error("invalid AUR package object");
+    const auto nonnegative_integer = [](const nlohmann::json& value, unsigned long long maximum) {
+        if (value.is_number_unsigned()) return value.get<unsigned long long>() <= maximum;
+        return value.is_number_integer() && value.get<long long>() >= 0 &&
+               static_cast<unsigned long long>(value.get<long long>()) <= maximum;
+    };
+    bool has_name = false;
+    // Visit present fields once instead of looking up every possible optional
+    // field. This also keeps validation cheap for name-only catalog records.
+    for (const auto& [field, value] : package.items()) {
+        if (field == "Name" || field == "Version" || field == "PackageBase") {
+            if (!value.is_string() || value.get_ref<const std::string&>().empty())
+                throw source_error("invalid AUR identity field: " + field);
+            if (field == "Name") has_name = true;
+        } else if (field == "Description" || field == "URL" || field == "URLPath" || field == "Maintainer") {
+            if (!value.is_null() && !value.is_string()) throw source_error("invalid AUR text field: " + field);
+        } else if (field == "NumVotes") {
+            if (!nonnegative_integer(value, std::numeric_limits<unsigned int>::max()))
+                throw source_error("invalid AUR vote count");
+        } else if (field == "Popularity") {
+            if (!value.is_number() || !std::isfinite(value.get<double>()) || value.get<double>() < 0)
+                throw source_error("invalid AUR popularity");
+        } else if (field == "OutOfDate" || field == "LastModified" || field == "FirstSubmitted") {
+            if (!value.is_null() && !nonnegative_integer(value, std::numeric_limits<unsigned long long>::max()))
+                throw source_error("invalid AUR timestamp: " + field);
+        } else if (field == "Depends" || field == "MakeDepends" || field == "CheckDepends" ||
+                   field == "OptDepends" || field == "Provides" || field == "Conflicts" || field == "Replaces") {
+            if (!value.is_array()) throw source_error("invalid AUR dependency array");
+            for (const auto& entry : value)
+                if (!entry.is_string()) throw source_error("invalid AUR dependency entry");
+        }
+    }
+    if (!has_name) throw source_error("invalid AUR package name");
+}
+
+bool retryable_transport(httplib::Error error) {
+    switch (error) {
+        case httplib::Error::Connection:
+        case httplib::Error::Read:
+        case httplib::Error::Write:
+        case httplib::Error::SSLConnection:
+        case httplib::Error::ConnectionTimeout:
+        case httplib::Error::ProxyConnection:
+        case httplib::Error::ConnectionClosed:
+        case httplib::Error::Timeout:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool retryable_status(int status) {
+    return status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
+}
+
 class Connection {
 public:
     explicit Connection(const Options& options)
         : options_(options), client_(options.origin.empty() ? origin() : options.origin) {
-        if (options.attempts == 0 || options.attempts > 5 || options.timeout.count() <= 0)
-            throw source_error("invalid AUR request retry/timeout limits");
+        validate_request_limits(options);
         client_.set_connection_timeout(std::min(options.timeout, std::chrono::milliseconds(5000)));
         client_.set_read_timeout(options.timeout);
         client_.set_write_timeout(options.timeout);
@@ -40,16 +109,21 @@ public:
                     if (!data.is_object() || data.value("type", std::string{}) == "error" ||
                         !data.contains("results") || !data["results"].is_array())
                         throw source_error("invalid AUR RPC response");
+                    std::set<std::string> seen;
+                    for (const auto& package : data["results"]) {
+                        validate_metadata(package);
+                        if (!seen.insert(package["Name"].get<std::string>()).second)
+                            throw source_error("duplicate AUR result package");
+                    }
                     return data;
                 } catch (const nlohmann::json::exception& e) {
                     throw source_error("invalid AUR RPC JSON: " + std::string(e.what()));
                 }
             }
-            const bool transient = !response || response->status == 408 || response->status == 429 ||
-                                   (response->status >= 500 && response->status <= 599);
+            const bool transient = response ? retryable_status(response->status) : retryable_transport(response.error());
             if (!transient || attempt + 1 == options_.attempts)
                 throw source_error("AUR request failed (" +
-                    (response ? "HTTP " + std::to_string(response->status) : "connection error") + ")");
+                    (response ? "HTTP " + std::to_string(response->status) : httplib::to_string(response.error())) + ")");
             auto delay = std::chrono::milliseconds(250 * (1 << attempt));
             if (response && response->status == 429) {
                 const auto header = response->get_header_value("Retry-After");
@@ -80,17 +154,13 @@ void validate_packages(const nlohmann::json& packages, const std::vector<std::st
         const auto name = package["Name"].get<std::string>();
         if (!requested.contains(name) || !seen.insert(name).second)
             throw source_error("unexpected or duplicate AUR info package: " + name);
-        for (const auto* field : {"Depends", "MakeDepends", "CheckDepends", "OptDepends", "Provides",
-                                  "Conflicts", "Replaces"}) {
-            if (!package.contains(field)) continue;
-            if (!package[field].is_array()) throw source_error("invalid AUR dependency array");
-            for (const auto& entry : package[field])
-                if (!entry.is_string()) throw source_error("invalid AUR dependency entry");
-        }
+
     }
 }
 
 } // namespace
+
+void validate_metadata(const nlohmann::json& package) { validate_metadata_impl(package); }
 
 std::string origin() {
     const auto* value = std::getenv("PACMKR_AUR_ORIGIN");
@@ -102,16 +172,25 @@ nlohmann::json get(const std::string& path, const Options& options) {
 }
 
 Download download(const std::string& path, std::chrono::seconds connect_timeout,
-                  std::chrono::seconds read_timeout) {
+                  std::chrono::seconds read_timeout, std::size_t max_bytes) {
+    const auto maximum = std::chrono::duration_cast<std::chrono::seconds>(kMaximumTimeout);
+    if (connect_timeout.count() <= 0 || read_timeout.count() <= 0 || max_bytes == 0 ||
+        connect_timeout > maximum || read_timeout > maximum - connect_timeout)
+        throw source_error("invalid AUR download limits");
     httplib::Client client(origin());
     client.set_connection_timeout(connect_timeout);
     client.set_read_timeout(read_timeout);
+    client.set_write_timeout(read_timeout);
+    client.set_max_timeout(connect_timeout + read_timeout);
+    client.set_payload_max_length(max_bytes);
+    client.set_default_headers({{"User-Agent", "pacmkr/1 AUR client"}});
     auto response = client.Get(path);
-    if (!response) return {};
-    return {response->status, std::move(response->body)};
+    if (!response) return {0, {}, httplib::to_string(response.error())};
+    return {response->status, std::move(response->body), {}};
 }
 
 InfoResult info(const std::vector<std::string>& names, const Options& options) {
+    validate_request_limits(options);
     if (options.concurrency == 0 || options.concurrency > 16 || options.names_per_request == 0 ||
         options.max_path_bytes < 32 || options.max_path_bytes > 7000)
         throw source_error("invalid AUR batch limits");

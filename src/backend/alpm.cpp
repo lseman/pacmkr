@@ -1697,7 +1697,7 @@ bool is_orphan(const std::string& name) {
     try {
         auto pkg = get_local_package(name);
         if (!pkg) return false;
-        return pkg->reason == Package::Reason::Dependency && pkg->required_by.empty();
+        return pkg->reason == Package::Reason::Dependency && is_unrequired(name, true);
     } catch (...) { return false; }
 }
 

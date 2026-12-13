@@ -3,6 +3,8 @@
 #include "pacmkr/core/error.h"
 
 #include <algorithm>
+#include <functional>
+#include <queue>
 #include <sstream>
 
 namespace pacmkr::dep_graph {
@@ -45,21 +47,20 @@ Schedule schedule(const std::map<std::string, std::vector<std::string>>& depende
         }
     }
 
-    std::vector<std::string> ready;
+    std::priority_queue<std::string, std::vector<std::string>, std::greater<>> ready;
     for (const auto& [name, degree] : in_degree) {
-        if (degree == 0) ready.push_back(name);
+        if (degree == 0) ready.push(name);
     }
 
     Schedule result;
     while (!ready.empty()) {
-        std::sort(ready.begin(), ready.end());
-        auto current = std::move(ready.front());
-        ready.erase(ready.begin());
+        auto current = ready.top();
+        ready.pop();
         result.order.push_back(current);
 
         for (const auto& dependent : dependents[current]) {
             depth[dependent] = std::max(depth[dependent], depth[current] + 1);
-            if (--in_degree[dependent] == 0) ready.push_back(dependent);
+            if (--in_degree[dependent] == 0) ready.push(dependent);
         }
     }
 

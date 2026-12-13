@@ -80,10 +80,13 @@ set(PACMKR_SOURCES
     src/core/config.cpp
     src/core/disk.cpp
     src/core/bm25_search.cpp
+    src/core/file_io.cpp
     src/core/maintainer_watch.cpp
     src/core/fuzzy_search.cpp
     src/core/optimize.cpp
     src/core/package.cpp
+    src/core/checksum.cpp
+    src/core/atomic_file.cpp
     src/core/pacman_config.cpp
     src/app/cli.cpp
 )
@@ -95,6 +98,7 @@ add_executable(pacmkr-repo
     src/repo/main.cpp
     src/backend/local_repo.cpp
     src/core/optimize.cpp
+    src/core/atomic_file.cpp
 )
 target_include_directories(pacmkr-repo PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -133,13 +137,23 @@ if(PACMKR_BUILD_TESTS)
     endfunction()
 
     foreach(name IN ITEMS
-            alpm_integration aur_git aur_review aur_rpc aur_search bm25 build_pipeline
-            checkpoint chroot cli cli_integration deps devel devel_build hybrid_search
-            maintainer_watch optimize package_policy pkgbuild provider_cli resolver
+            alpm_integration aur_cache aur_catalog aur_git aur_review aur_rpc aur_search bm25 build_pipeline
+            checkpoint chroot cli cli_integration deps devel devel_build devel_cancel hybrid_search
+            maintainer_watch optimize package_policy pkgbuild process provider_cli resolver
             scheduler source terminal)
         pacmkr_add_test(${name})
     endforeach()
     pacmkr_add_test(local_repo src/backend/local_repo.cpp)
+    target_link_options(test_aur_git PRIVATE "LINKER:--wrap=fork" "LINKER:--wrap=_Znwm" "LINKER:--wrap=mkdir")
+    target_link_options(test_aur_cache PRIVATE "LINKER:--wrap=fgetc")
+    target_link_options(test_devel PRIVATE "LINKER:--wrap=getdelim")
+    target_link_options(test_pkgbuild PRIVATE "LINKER:--wrap=read" "LINKER:--wrap=waitpid")
+    target_link_options(test_local_repo PRIVATE "LINKER:--wrap=flock" "LINKER:--wrap=getdelim")
+    target_link_options(test_build_pipeline PRIVATE "LINKER:--wrap=write" "LINKER:--wrap=close")
+    target_link_options(test_checkpoint PRIVATE "LINKER:--wrap=fsync" "LINKER:--wrap=close" "LINKER:--wrap=flock" "LINKER:--wrap=read")
+    target_link_options(test_chroot PRIVATE "LINKER:--wrap=write" "LINKER:--wrap=close")
+    target_link_options(test_bm25 PRIVATE "LINKER:--wrap=read" "LINKER:--wrap=write" "LINKER:--wrap=close")
+    set_tests_properties(local_repo PROPERTIES TIMEOUT 45)
 
     # These drive the real executable.
     foreach(name IN ITEMS cli_integration package_policy provider_cli)
@@ -147,14 +161,31 @@ if(PACMKR_BUILD_TESTS)
         add_dependencies(test_${name} pacmkr)
     endforeach()
 
-    set_tests_properties(aur_rpc resolver PROPERTIES TIMEOUT 60)
+    set_tests_properties(aur_cache aur_rpc aur_catalog resolver devel devel_cancel PROPERTIES TIMEOUT 60)
     set_tests_properties(provider_cli PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
     set_tests_properties(checkpoint chroot PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     set_tests_properties(devel_build PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77)
-    set_tests_properties(scheduler cli_integration package_policy PROPERTIES TIMEOUT 45)
+    set_tests_properties(bm25 scheduler cli_integration package_policy process pkgbuild PROPERTIES TIMEOUT 45)
 
     add_executable(benchmark_search EXCLUDE_FROM_ALL tests/benchmark_search.cpp)
     target_link_libraries(benchmark_search PRIVATE pacmkr_core)
+
+    add_executable(benchmark_index_load EXCLUDE_FROM_ALL tests/benchmark_index_load.cpp)
+    target_link_libraries(benchmark_index_load PRIVATE pacmkr_core)
+
+    add_executable(benchmark_dep_graph EXCLUDE_FROM_ALL tests/benchmark_dep_graph.cpp)
+    target_link_libraries(benchmark_dep_graph PRIVATE pacmkr_core)
+
+    add_executable(benchmark_resolver EXCLUDE_FROM_ALL tests/benchmark_resolver.cpp)
+    target_link_libraries(benchmark_resolver PRIVATE pacmkr_core)
+
+    add_executable(benchmark_tool_lookup EXCLUDE_FROM_ALL tests/benchmark_tool_lookup.cpp)
+    target_link_libraries(benchmark_tool_lookup PRIVATE pacmkr_core)
+
+    add_executable(benchmark_hash EXCLUDE_FROM_ALL tests/benchmark_hash.cpp)
+    target_link_libraries(benchmark_hash PRIVATE pacmkr_core)
+    add_executable(benchmark_hybrid_search EXCLUDE_FROM_ALL tests/benchmark_hybrid_search.cpp)
+    target_link_libraries(benchmark_hybrid_search PRIVATE pacmkr_core)
 endif()
 
 # ─── Install ─────────────────────────────────────────────────────────

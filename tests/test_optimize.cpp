@@ -4,10 +4,74 @@
 #include <filesystem>
 #include <fstream>
 #include <unistd.h>
+#include <sys/wait.h>
 
 #include "pacmkr/core/optimize.h"
 
 namespace {
+
+void test_native_tool_lookup() {
+    const auto child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        namespace fs = std::filesystem;
+        char pattern[] = "/tmp/pacmkr-tool-lookup-XXXXXX";
+        const auto directory = mkdtemp(pattern);
+        assert(directory);
+        const fs::path base{directory};
+        const auto original_directory = fs::current_path();
+        fs::current_path(base);
+        auto executable = [](const fs::path& path) {
+            std::ofstream(path) << "#!/bin/sh\nexit 0\n";
+            fs::permissions(path, fs::perms::owner_all);
+        };
+        auto long_directory = base;
+        for (int i = 0; i < 3; ++i) long_directory /= std::string(100, 'a' + i);
+        fs::create_directories(long_directory);
+        executable(long_directory / "lookup-probe");
+        const std::string old_path = std::getenv("PATH") ? std::getenv("PATH") : "/usr/bin:/bin";
+        const auto long_search = long_directory.string() + ":" + old_path;
+        assert(setenv("PATH", long_search.c_str(), 1) == 0);
+        assert(pacmkr::optimize::find_tool("lookup-probe") == (long_directory / "lookup-probe").string());
+
+        const auto first = base / "first", second = base / "second";
+        fs::create_directories(first / "lookup-probe"); // A directory is not a tool.
+        fs::create_directories(second);
+        executable(second / "lookup-probe");
+        const auto search = first.string() + ":" + second.string();
+        assert(setenv("PATH", search.c_str(), 1) == 0); // No which in this PATH.
+        assert(pacmkr::optimize::find_tool("lookup-probe") == (second / "lookup-probe").string());
+        fs::remove(first / "lookup-probe");
+        std::ofstream(first / "lookup-probe") << "not executable";
+        assert(pacmkr::optimize::find_tool("lookup-probe") == (second / "lookup-probe").string());
+        executable(first / "lookup-probe");
+        assert(pacmkr::optimize::find_tool("lookup-probe") == (first / "lookup-probe").string());
+        fs::create_symlink(second / "lookup-probe", first / "symlink-probe");
+        assert(pacmkr::optimize::find_tool("symlink-probe") == (first / "symlink-probe").string());
+        fs::create_symlink(base / "absent", first / "missing-probe");
+        assert(!pacmkr::optimize::find_tool("missing-probe"));
+        executable(base / "local-probe");
+        for (const auto& value : {std::string{}, ":" + second.string(), second.string() + ":"}) {
+            assert(setenv("PATH", value.c_str(), 1) == 0);
+            assert(pacmkr::optimize::find_tool("local-probe") == "./local-probe");
+        }
+        assert(pacmkr::optimize::find_tool((long_directory / "lookup-probe").string()) ==
+               (long_directory / "lookup-probe").string());
+        assert(!pacmkr::optimize::find_tool(""));
+        assert(!pacmkr::optimize::find_tool(std::string("local-probe\0hidden", 18)));
+        executable(base / "literal tool");
+        assert(setenv("PATH", "", 1) == 0);
+        assert(pacmkr::optimize::find_tool("literal tool") == "./literal tool");
+        assert(unsetenv("PATH") == 0);
+        const auto shell = pacmkr::optimize::find_tool("sh");
+        assert(shell && fs::is_regular_file(*shell));
+        fs::current_path(original_directory);
+        fs::remove_all(base);
+        _exit(0);
+    }
+    int status{};
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
 
 void test_flags_extend_configured_baseline() {
     pacmkr::optimize::OptConfig config;
@@ -56,6 +120,7 @@ void test_compiler_specific_optimizers() {
 } // namespace
 
 int main() {
+    test_native_tool_lookup();
     test_flags_extend_configured_baseline();
     test_auto_mode_resolves_to_available_tools();
     test_compiler_specific_optimizers();

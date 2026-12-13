@@ -134,7 +134,7 @@ def benchmark(binary: Path, base: Path, args, origin: str, stats: dict,
         discovery_ms, actual = run()
         if expected != actual:
             raise RuntimeError("Cached and discovery searches disagree")
-        results.append({"query": query, "first_index_ms": first_ms,
+        results.append({"query": query, "result_names": expected, "first_index_ms": first_ms,
                         "warm_median_ms": statistics.median(timings),
                         "warm_min_ms": min(timings), "warm_max_ms": max(timings),
                         "warm_requests": warm_requests, "discovery_ms": discovery_ms,

@@ -1,0 +1,74 @@
+Full sanitizer validation: 2026-12-02
+Compiler: Clang 23.1.5, Debug
+CXX_FLAGS = -g -std=c++23 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
+
+Build: cmake --build build-loop-sanitize --parallel 6
+Tests: ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ctest --test-dir build-loop-sanitize --output-on-failure --parallel 4
+
+Test project /data/dev/pacmkr/build-loop-sanitize
+      Start 17: devel_cancel
+      Start 16: devel_build
+      Start 13: cli_integration
+      Start  8: bm25
+ 1/28 Test  #8: bm25 .............................   Passed    2.42 sec
+      Start 25: scheduler
+ 2/28 Test #13: cli_integration ..................   Passed    2.59 sec
+      Start  6: aur_rpc
+ 3/28 Test #25: scheduler ........................   Passed    2.13 sec
+      Start  1: alpm_integration
+ 4/28 Test  #1: alpm_integration .................   Passed    0.25 sec
+      Start  3: aur_catalog
+ 5/28 Test  #3: aur_catalog ......................   Passed    0.64 sec
+      Start 15: devel
+ 6/28 Test #15: devel ............................   Passed    0.22 sec
+      Start 14: deps
+ 7/28 Test #14: deps .............................   Passed    0.32 sec
+      Start 24: resolver
+ 8/28 Test  #6: aur_rpc ..........................   Passed    3.47 sec
+      Start 12: cli
+ 9/28 Test #12: cli ..............................   Passed    0.01 sec
+      Start 18: hybrid_search
+10/28 Test #18: hybrid_search ....................   Passed    0.01 sec
+      Start  7: aur_search
+11/28 Test  #7: aur_search .......................   Passed    0.06 sec
+      Start  2: aur_cache
+12/28 Test  #2: aur_cache ........................   Passed    0.03 sec
+      Start  4: aur_git
+13/28 Test  #4: aur_git ..........................   Passed    0.10 sec
+      Start  5: aur_review
+14/28 Test  #5: aur_review .......................   Passed    0.10 sec
+      Start  9: build_pipeline
+15/28 Test #24: resolver .........................   Passed    0.53 sec
+      Start 10: checkpoint
+16/28 Test  #9: build_pipeline ...................   Passed    2.37 sec
+      Start 11: chroot
+17/28 Test #16: devel_build ......................   Passed    9.21 sec
+      Start 19: maintainer_watch
+18/28 Test #19: maintainer_watch .................   Passed    0.01 sec
+      Start 20: optimize
+19/28 Test #20: optimize .........................   Passed    0.02 sec
+      Start 21: package_policy
+20/28 Test #11: chroot ...........................   Passed    2.60 sec
+      Start 22: pkgbuild
+21/28 Test #22: pkgbuild .........................   Passed    0.02 sec
+      Start 23: provider_cli
+22/28 Test #10: checkpoint .......................   Passed   14.85 sec
+      Start 26: source
+23/28 Test #26: source ...........................   Passed    0.02 sec
+      Start 27: terminal
+24/28 Test #27: terminal .........................   Passed    0.01 sec
+      Start 28: local_repo
+25/28 Test #28: local_repo .......................   Passed    0.01 sec
+26/28 Test #17: devel_cancel .....................   Passed   23.15 sec
+27/28 Test #21: package_policy ...................   Passed   16.63 sec
+28/28 Test #23: provider_cli .....................   Passed   24.03 sec
+
+100% tests passed out of 28
+
+Total Test time (real) =  35.38 sec
+
+Static analysis: clang-tidy -p build-loop-sanitize src/build/scheduler.cpp src/backend/devel.cpp src/backend/aur_rpc.cpp --checks='-*,clang-analyzer-core.*,clang-analyzer-cplusplus.*,clang-analyzer-unix.*,bugprone-use-after-move,bugprone-dangling-handle' --header-filter='/data/dev/pacmkr/(include|src)/' --quiet
+Exit status: 0; no findings from the selected checks in these three translation units.
+[1/3] Processing file /data/dev/pacmkr/src/build/scheduler.cpp.
+[2/3] Processing file /data/dev/pacmkr/src/backend/devel.cpp.
+[3/3] Processing file /data/dev/pacmkr/src/backend/aur_rpc.cpp.

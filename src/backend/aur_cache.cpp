@@ -1,7 +1,14 @@
 #include "pacmkr/backend/aur_cache.h"
+#include "pacmkr/backend/alpm.h"
 #include "pacmkr/core/error.h"
+#include "pacmkr/core/atomic_file.h"
+#include "pacmkr/core/file_io.h"
+#include "pacmkr/core/process.h"
 #include "pacmkr/core/bm25_search.h"
 #include <future>
+#include <array>
+#include <charconv>
+#include <limits>
 #include "pacmkr/app/terminal.h"
 
 #include <zlib.h>
@@ -11,7 +18,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
-#include <fstream>
+#include <cstdio>
+#include <sys/stat.h>
 #include <iostream>
 #include <sstream>
 #include <cctype>
@@ -49,7 +57,8 @@ struct NameIndex {
 static NameIndex fetch_index() {
     auto res = aur_rpc::download("/packages.gz", std::chrono::seconds(10), std::chrono::seconds(60));
     if (res.status != 200) {
-        throw source_error("Failed to fetch AUR index (HTTP " + std::to_string(res.status) + ")");
+        throw source_error("Failed to fetch AUR index: " + (res.status
+            ? "HTTP " + std::to_string(res.status) : res.error.empty() ? "incomplete response" : res.error));
     }
 
     // Decompress gzipped content
@@ -57,33 +66,38 @@ static NameIndex fetch_index() {
     strm.avail_in = static_cast<unsigned int>(res.body.size());
     strm.next_in = reinterpret_cast<Bytef*>(res.body.data());
 
-    // WBIT 31 = auto-detect zlib or gzip format
-    if (inflateInit2(&strm, 31 + 16) != Z_OK) {
+    constexpr int window_bits = 32 + MAX_WBITS; // Auto-detect zlib/gzip headers.
+    if (inflateInit2(&strm, window_bits) != Z_OK)
         throw source_error("Failed to initialize gzip decompression");
-    }
+    struct Inflater {
+        z_streamp stream;
+        ~Inflater() { inflateEnd(stream); }
+    } cleanup{&strm};
 
     std::string decompressed;
     char buf[65536];
-    strm.avail_out = sizeof(buf);
-    strm.next_out = reinterpret_cast<Bytef*>(buf);
-
+    constexpr std::size_t maximum = 16 * 1024 * 1024;
     for (;;) {
-        int ret = inflate(&strm, Z_SYNC_FLUSH);
-        size_t have = sizeof(buf) - strm.avail_out;
-        decompressed.append(buf, have);
-        if (decompressed.size() > 16 * 1024 * 1024) {
-            inflateEnd(&strm);
-            throw source_error("AUR names exceed 16 MiB");
-        }
-        if (ret == Z_STREAM_END) break;
-        if (ret != Z_OK) {
-            inflateEnd(&strm);
-            throw source_error("Gzip decompression failed");
-        }
         strm.avail_out = sizeof(buf);
         strm.next_out = reinterpret_cast<Bytef*>(buf);
+        const int status = inflate(&strm, Z_NO_FLUSH);
+        const auto have = sizeof(buf) - strm.avail_out;
+        if (have > maximum - decompressed.size()) throw source_error("AUR names exceed 16 MiB");
+        decompressed.append(buf, have);
+        if (status == Z_STREAM_END) {
+            if (strm.avail_in == 0) break;
+            // Gzip permits concatenated members. Consume every member rather
+            // than publishing a partial catalog or silently ignoring garbage.
+            auto* next = strm.next_in;
+            const auto remaining = strm.avail_in;
+            if (inflateReset2(&strm, window_bits) != Z_OK)
+                throw source_error("Failed to reset gzip decompression");
+            strm.next_in = next;
+            strm.avail_in = remaining;
+        } else if (status != Z_OK) {
+            throw source_error("Gzip decompression failed");
+        }
     }
-    inflateEnd(&strm);
 
     // Parse index lines
     NameIndex result;
@@ -95,96 +109,52 @@ static NameIndex fetch_index() {
 
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
-        const auto end_name = line.find('\t');
-        result.names.push_back(line.substr(0, end_name));
+        const std::string_view row{line};
+        const auto end_name = row.find('\t');
+        const auto name = row.substr(0, end_name);
+        if (name.empty() || name.size() > 4096 || std::any_of(name.begin(), name.end(), [](unsigned char c) {
+                return std::isspace(c) || std::iscntrl(c);
+            })) throw source_error("invalid AUR catalog name");
+        if (result.names.size() >= 1000000) throw source_error("too many AUR names");
+        result.names.emplace_back(name);
+        if (end_name == std::string_view::npos) continue;
 
-        // Parse tab-separated fields
-        size_t pos = 0;
-        std::string name, version;
+        // Legacy rows: Name, Version, Votes, Popularity, OutOfDate, Maintainer.
+        // Statistics may be blank (unknown/zero), but partial numbers, overflow
+        // and invalid metadata must not replace an existing healthy catalog.
+        std::array<std::string_view, 5> fields{};
+        fields[0] = name;
+        auto position = end_name + 1;
+        for (std::size_t i = 1; i < fields.size(); ++i) {
+            const auto tab = row.find('\t', position);
+            if (tab == std::string_view::npos) throw source_error("incomplete legacy AUR catalog record");
+            fields[i] = row.substr(position, tab - position);
+            position = tab + 1;
+        }
+        const auto number = []<class T>(std::string_view text, T& value) {
+            if (text.empty()) return;
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size())
+                throw source_error("invalid legacy AUR catalog number");
+        };
         unsigned int votes = 0;
-        double popularity = 0.0;
+        double popularity = 0;
         unsigned long long outofdate = 0;
-
-        // Name
-        size_t tab = line.find('\t', pos);
-        if (tab == std::string::npos) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            continue;
-        }
-        name = line.substr(pos, tab - pos);
-        pos = tab + 1;
-
-        // Version
-        tab = line.find('\t', pos);
-        if (tab == std::string::npos) continue;
-        version = line.substr(pos, tab - pos);
-        pos = tab + 1;
-
-        // NumVotes
-        tab = line.find('\t', pos);
-        if (tab == std::string::npos) continue;
-        try { votes = std::stoul(line.substr(pos, tab - pos)); } catch (...) {}
-        pos = tab + 1;
-
-        // Popularity
-        tab = line.find('\t', pos);
-        if (tab == std::string::npos) continue;
-        try { popularity = std::stod(line.substr(pos, tab - pos)); } catch (...) {}
-        pos = tab + 1;
-
-        // OutOfDate
-        tab = line.find('\t', pos);
-        if (tab == std::string::npos) continue;
-        try { outofdate = std::stoull(line.substr(pos, tab - pos)); } catch (...) {}
-        pos = tab + 1;
-        // Maintainer (pos to end) — not stored in index cache
-
-        // Build JSON object
-        json pkg = json::object();
-        pkg["Name"] = name;
-        pkg["Version"] = version;
-        pkg["NumVotes"] = votes;
-        pkg["Popularity"] = popularity;
-        pkg["OutOfDate"] = outofdate;
-        result.metadata[name] = std::move(pkg);
+        number(fields[2], votes);
+        number(fields[3], popularity);
+        number(fields[4], outofdate);
+        json pkg{{"Name", std::string(name)}, {"Version", std::string(fields[1])},
+                 {"NumVotes", votes}, {"Popularity", popularity}, {"OutOfDate", outofdate}};
+        aur_rpc::validate_metadata(pkg);
+        auto key = std::string(name);
+        const auto previous = result.metadata.find(key);
+        if (previous != result.metadata.end()) {
+            if (*previous != pkg) throw source_error("conflicting legacy AUR catalog metadata: " + key);
+        } else result.metadata[std::move(key)] = std::move(pkg);
     }
 
+    if (result.names.empty()) throw source_error("AUR search index is empty");
     return result;
-}
-
-/// Simple Arch Linux version comparison.
-static int ver_cmp(const std::string& a, const std::string& b) {
-    auto lower = [](std::string s) -> std::string {
-        std::transform(s.begin(), s.end(), s.begin(), ::tolower);
-        return s;
-    };
-
-    std::string la = lower(a), lb = lower(b);
-
-    // Arch keyword ordering
-    static const char* keywords[] = {"", "pre", "c", "rc", "a", "b", "ssl", "rel"};
-    auto kw_pos = [&](const std::string& s) -> int {
-        for (int i = 0; i < static_cast<int>(sizeof(keywords)/sizeof(keywords[0])); ++i) {
-            if (keywords[i] == s) return i;
-        }
-        return -1;
-    };
-
-    int ai = kw_pos(la), bi = kw_pos(lb);
-    if (ai >= 0 && bi >= 0) return (ai < bi ? -1 : (ai > bi ? 1 : 0));
-    if (ai >= 0) return -1;
-    if (bi >= 0) return 1;
-
-    // Numeric comparison for alpha segments containing digits
-    auto a_num = la.find_first_of("0123456789");
-    auto b_num = lb.find_first_of("0123456789");
-    if (a_num != std::string::npos && b_num != std::string::npos) {
-        unsigned long long an = std::stoull(la.substr(a_num));
-        unsigned long long bn = std::stoull(lb.substr(b_num));
-        if (an != bn) return (an < bn ? -1 : 1);
-    }
-
-    return la.compare(lb);
 }
 
 } // anonymous
@@ -202,6 +172,10 @@ static long long now_unix() {
     return std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+static bool timestamp_is_recent(long long timestamp, long long now, std::chrono::seconds ttl) {
+    return timestamp <= now && timestamp >= 0 && now - timestamp < ttl.count();
 }
 
 // ─── Global state (file-local, accessible to all functions in this file) ──
@@ -243,19 +217,9 @@ static void save_names(std::vector<std::string> names) {
     if (text.size() > 16 * 1024 * 1024) throw source_error("AUR names exceed 16 MiB");
     const auto signature = names_signature(text);
     const auto destination = names_path(signature);
-    std::filesystem::create_directories(destination.parent_path());
-    const auto temporary = destination.string() + ".tmp-" + std::to_string(getpid());
-    try {
-        std::ofstream output(temporary, std::ios::binary);
-        output.write(text.data(), static_cast<std::streamsize>(text.size()));
-        output.flush();
-        if (!output) throw source_error("cannot write AUR names");
-        output.close();
-        std::filesystem::rename(temporary, destination);
-    } catch (...) {
-        std::error_code error;
-        std::filesystem::remove(temporary, error);
-        throw;
+    try { atomic_file::write_private(destination, text); }
+    catch (const std::exception& error) {
+        throw source_error("cannot write AUR names: " + std::string(error.what()));
     }
     g_names = std::move(names);
     g_names_signature = signature;
@@ -267,12 +231,10 @@ static void load_names() {
     g_names_loaded = true;
     try {
         const auto path = names_path(g_names_signature);
-        if (std::filesystem::file_size(path) > 16 * 1024 * 1024) throw source_error("oversized AUR names");
-        std::ifstream input(path, std::ios::binary);
-        const std::string text{std::istreambuf_iterator<char>(input), {}};
-        if (!input || names_signature(text) != g_names_signature || text.empty() || text.back() != '\n')
+        const auto text = file_io::read_regular_file(path, 16 * 1024 * 1024);
+        if (!text || names_signature(*text) != g_names_signature || text->empty() || text->back() != '\n')
             throw source_error("invalid AUR names");
-        std::istringstream lines(text);
+        std::istringstream lines(*text);
         for (std::string name; std::getline(lines, name);) {
             if (g_names.size() >= 1000000 || name.empty() || name.size() > 4096 ||
                 std::any_of(name.begin(), name.end(), [](unsigned char c) { return std::isspace(c) || std::iscntrl(c); }) ||
@@ -289,76 +251,124 @@ static void save_to_disk();
 
 static bool load_from_disk() {
     auto path = get_cache_path();
-    if (!std::filesystem::exists(path)) return false;
-
-    std::ifstream file(path);
-    if (!file) return false;
+    process::FileDescriptor descriptor(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (descriptor.get() < 0) return false;
+    struct stat status{};
+    if (::fstat(descriptor.get(), &status) != 0 || !S_ISREG(status.st_mode)) return false;
+    auto* stream = ::fdopen(descriptor.get(), "r");
+    if (!stream) return false;
+    (void)descriptor.release();
+    struct Stream {
+        std::FILE* file;
+        ~Stream() { std::fclose(file); }
+    } file{stream};
 
     try {
-        json data = json::parse(file);
-        g_search_index_complete = data.value("search_index_complete", false);
-        if (data.contains("name_index")) {
-            const auto& signature = data["name_index"];
-            if (signature.is_number_unsigned() && signature.get<std::uint64_t>() != 0)
-                g_names_signature = signature.get<std::uint64_t>();
-            else g_search_index_complete = false;
-        }
-        if (data.contains("search_checked") && data["search_checked"].is_object()) {
-            for (const auto& [term, timestamp] : data["search_checked"].items())
-                if (timestamp.is_number_integer()) g_search_checked[term] = timestamp.get<long long>();
-        }
-        if (data.contains("search_broad") && data["search_broad"].is_object()) {
-            for (const auto& [term, timestamp] : data["search_broad"].items())
-                if (timestamp.is_number_integer()) g_search_broad[term] = timestamp.get<long long>();
-        }
-        if (data.contains("checked") && data["checked"].is_object()) {
-            for (auto& [name, ts] : data["checked"].items()) {
-                if (ts.is_number()) g_checked[name] = ts.get<long long>();
+        json data = json::parse(file.file);
+        // The parser treats a failed read like EOF. Never publish a valid
+        // JSON prefix when the underlying stream did not finish cleanly.
+        if (std::ferror(file.file)) return false;
+        if (!data.is_object() || !data.contains("packages") ||
+            (!data["packages"].is_object() && !data["packages"].is_array())) return false;
+        // Stage all validated state before publishing it. Broken records must
+        // not poison healthy metadata or become fresh negative cache entries.
+        std::map<std::string, json> packages;
+        const auto timestamps = [&](const char* key) {
+            std::map<std::string, long long> values;
+            const auto found = data.find(key);
+            if (found == data.end() || !found->is_object()) return values;
+            for (const auto& [name, value] : found->items()) {
+                if (name.empty() || name.size() > 4096) continue;
+                if (std::string_view(key) == "checked" && detail::url_encode(name).size() +
+                    std::string_view("/rpc?v=5&type=info&arg[]=").size() > aur_rpc::Options{}.max_path_bytes) continue;
+                if (value.is_number_unsigned() && value.get<unsigned long long>() <=
+                    static_cast<unsigned long long>(std::numeric_limits<long long>::max()))
+                    values[name] = static_cast<long long>(value.get<unsigned long long>());
+                else if (!value.is_number_unsigned() && value.is_number_integer() && value.get<long long>() >= 0)
+                    values[name] = value.get<long long>();
+            }
+            return values;
+        };
+        auto checked = timestamps("checked");
+        auto search_checked = timestamps("search_checked");
+        auto search_broad = timestamps("search_broad");
+        std::set<std::string> rejected;
+        bool unidentified = false;
+        const auto accept = [&](const std::string& name, json& package) {
+            try {
+                const auto identity = package.find("Name");
+                if (rejected.contains(name) || !package.is_object() || identity == package.end() ||
+                    !identity->is_string() || identity->get_ref<const std::string&>() != name || name.empty())
+                    throw source_error("invalid cached AUR identity");
+                // Legacy complete catalogs encoded missing versions as empty
+                // strings. They remain name-only records, not verified info.
+                const auto version = package.find("Version");
+                if (version == package.end()) checked.erase(name);
+                else if (version->is_string() && version->get_ref<const std::string&>().empty()) {
+                    package.erase(version);
+                    checked.erase(name);
+                }
+                aur_rpc::validate_metadata(package);
+                if (!packages.emplace(name, std::move(package)).second)
+                    throw source_error("duplicate cached AUR package");
+            } catch (const std::exception&) {
+                packages.erase(name);
+                checked.erase(name);
+                rejected.insert(name);
+            }
+        };
+        if (data["packages"].is_object()) {
+            for (auto& [name, package] : data["packages"].items()) accept(name, package);
+        } else {
+            for (auto& package : data["packages"]) {
+                const auto name = package.is_object() ? package.find("Name") : package.end();
+                if (!package.is_object() || name == package.end() || !name->is_string()) {
+                    unidentified = true;
+                    continue;
+                }
+                const auto identity = name->get<std::string>();
+                accept(identity, package);
             }
         }
-        if (data.contains("packages")) {
-            if (data["packages"].is_array()) {
-                // Old format: array of package objects
-                for (auto& pkg : data["packages"]) {
-                    if (pkg.contains("Name")) {
-                        std::string name = pkg["Name"].get<std::string>();
-                        g_aur_data[name] = std::move(pkg);
-                    }
-                }
-            } else if (data["packages"].is_object()) {
-                // New format: object keyed by package name
-                for (auto& [name, pkg] : data["packages"].items()) {
-                    if (pkg.contains("Name")) {
-                        g_aur_data[name] = std::move(pkg);
-                    }
-                }
-            }
-            if (g_search_index_complete && !g_names_signature) {
-                try {
-                    std::vector<std::string> names;
-                    for (const auto& [name, package] : g_aur_data) { (void)package; names.push_back(name); }
-                    save_names(std::move(names));
-                    for (auto it = g_aur_data.begin(); it != g_aur_data.end();) {
-                        if (!it->second.contains("Description") && it->second.value("Version", std::string{}).empty())
-                            it = g_aur_data.erase(it);
-                        else ++it;
-                    }
-                    save_to_disk();
-                } catch (const std::exception& e) {
-                    std::cerr << "warning: cannot migrate AUR names: " << e.what() << '\n';
-                }
-            }
-            return true;
+        if (unidentified) checked.clear();
+        if (unidentified || !rejected.empty()) search_checked.clear();
+        bool complete = data.contains("search_index_complete") && data["search_index_complete"].is_boolean()
+            && data["search_index_complete"].get<bool>();
+        std::uint64_t signature = 0;
+        if (const auto found = data.find("name_index"); found != data.end()) {
+            if (found->is_number_unsigned()) signature = found->get<std::uint64_t>();
+            if (!signature) complete = false;
         }
+        if (!signature && (unidentified || !rejected.empty())) complete = false;
+        g_aur_data = std::move(packages);
+        g_checked = std::move(checked);
+        g_search_checked = std::move(search_checked);
+        g_search_broad = std::move(search_broad);
+        g_search_index_complete = complete;
+        g_names_signature = signature;
+        if (g_search_index_complete && !g_names_signature) {
+            try {
+                std::vector<std::string> names;
+                for (const auto& [name, package] : g_aur_data) { (void)package; names.push_back(name); }
+                save_names(std::move(names));
+                for (auto it = g_aur_data.begin(); it != g_aur_data.end();) {
+                    if (!it->second.contains("Description") && it->second.value("Version", std::string{}).empty()) {
+                        g_checked.erase(it->first);
+                        it = g_aur_data.erase(it);
+                    } else ++it;
+                }
+                save_to_disk();
+            } catch (const std::exception& e) {
+                std::cerr << "warning: cannot migrate AUR names: " << e.what() << '\n';
+            }
+        }
+        return true;
     } catch (...) {}
 
     return false;
 }
 static void save_to_disk() {
-    g_rank_index.reset();
-    auto path = get_cache_path();
-    std::filesystem::create_directories(path.parent_path());
-
+    const auto path = get_cache_path();
     json data;
     data["search_index_complete"] = g_search_index_complete;
     if (g_names_signature) data["name_index"] = g_names_signature;
@@ -373,29 +383,22 @@ static void save_to_disk() {
         data["checked"][name] = ts;
     }
 
-    const auto temporary = path.string() + ".tmp-" + std::to_string(getpid());
-    try {
-        std::ofstream file(temporary, std::ios::trunc);
-        file << data.dump();
-        file.flush();
-        if (!file) throw source_error("cannot write AUR cache");
-        file.close();
-        std::filesystem::rename(temporary, path);
-    } catch (...) {
-        std::error_code error;
-        std::filesystem::remove(temporary, error);
-        throw;
+    try { atomic_file::write_private(path, data.dump()); }
+    catch (const std::exception& error) {
+        throw source_error("cannot write AUR cache: " + std::string(error.what()));
     }
 }
 
 static bool cache_is_stale() {
     auto path = get_cache_path();
-    if (!std::filesystem::exists(path)) return true;
-
     std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error) || error) return true;
     const auto modified = std::filesystem::last_write_time(path, error);
     if (error) return true;
-    return std::filesystem::file_time_type::clock::now() - modified > kCheckTtl;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    // Clock rollback cannot make a cache trustworthy indefinitely. Compare
+    // timestamps rather than subtracting a potentially extreme file time.
+    return modified > now || modified <= now - kCheckTtl;
 }
 
 /// Incrementally update the cache by fetching only stale packages.
@@ -403,10 +406,8 @@ static void incremental_update() {
     // Collect packages that are stale (checked > 3 hours ago or never checked).
     std::vector<std::string> stale_names;
     const long long now = now_unix();
-    const long long ttl_seconds =
-        std::chrono::duration_cast<std::chrono::seconds>(kCheckTtl).count();
     for (auto& [name, ts] : g_checked) {
-        if (now - ts > ttl_seconds) {
+        if (!timestamp_is_recent(ts, now, kCheckTtl)) {
             stale_names.push_back(name);
         }
     }
@@ -426,7 +427,11 @@ static void incremental_update() {
 static void fetch_metadata(const std::vector<bm25::RankedResult>& matches) {
     std::vector<std::string> missing;
     for (const auto& match : matches) {
-        if (!g_aur_data.contains(match.label) || !g_aur_data.at(match.label).contains("Description")) missing.push_back(match.label);
+        const auto cached = g_aur_data.find(match.label);
+        if (cached == g_aur_data.end()) { missing.push_back(match.label); continue; }
+        const auto version = cached->second.find("Version");
+        if (!cached->second.contains("Description") || version == cached->second.end() ||
+            !version->is_string() || version->get_ref<const std::string&>().empty()) missing.push_back(match.label);
     }
     if (missing.empty()) return;
     try {
@@ -456,8 +461,7 @@ static void discover_descriptions(const std::string& query) {
                            std::chrono::seconds ttl) {
         const auto found = times.find(term);
         if (found == times.end()) return false;
-        const auto age = now_unix() - found->second;
-        return age >= 0 && age < ttl.count();
+        return timestamp_is_recent(found->second, now_unix(), ttl);
     };
     const auto persist = [] {
         try { save_to_disk(); }
@@ -495,7 +499,7 @@ static void discover_descriptions(const std::string& query) {
                 if (!cached.is_object()) cached = json::object();
                 cached.update(package);
             }
-            g_rank_index.reset();
+            if (!data["results"].empty()) g_rank_index.reset();
             g_search_checked[term] = now_unix();
             persist();
             return;
@@ -515,7 +519,7 @@ static void discover_descriptions(const std::string& query) {
 
 // ─── Public API ──────────────────────────────────────────────────────
 
-void init(bool force_refresh) {
+void init(bool force_refresh, InitMode mode) {
     if (g_initialized) return;
 
     // Load from disk first
@@ -540,7 +544,7 @@ void init(bool force_refresh) {
                 std::cerr << "warning: no cached data available\n";
             }
         }
-    } else {
+    } else if (mode == InitMode::RefreshStale) {
         // Incremental update: only fetch stale packages via RPC.
         incremental_update();
     }
@@ -595,6 +599,15 @@ static std::vector<std::string> provided_names(const json& pkg) {
         names.push_back(std::move(name));
     }
     return names;
+}
+
+static unsigned long long timestamp(const json& package, const char* field) {
+    const auto value = package.find(field);
+    if (value == package.end()) return 0;
+    if (value->is_number_unsigned()) return value->get<unsigned long long>();
+    if (value->is_number_integer() && value->get<long long>() > 0)
+        return static_cast<unsigned long long>(value->get<long long>());
+    return 0;
 }
 
 // Metadata documents and the signature binding a persisted index to them,
@@ -686,7 +699,8 @@ std::vector<SearchResult> search(const std::string& query, unsigned int limit, S
             g_rank_index->save(index_path, signature);
         }
     }
-    auto bm25_results = g_rank_index->search(query, limit);
+    auto bm25_results = g_rank_index->search(query, order == SortOrder::Relevance
+        ? limit : std::numeric_limits<unsigned int>::max());
 
     if (bm25_results.empty()) return {};
 
@@ -724,8 +738,8 @@ std::vector<SearchResult> search(const std::string& query, unsigned int limit, S
         sr.numvotes = pkg.value("NumVotes", 0u);
         sr.popularity = pkg.contains("Popularity") && pkg["Popularity"].is_number()
                         ? pkg["Popularity"].get<double>() : 0.0;
-        sr.outofdate_ts = pkg.contains("OutOfDate") && pkg["OutOfDate"].is_number_unsigned()
-            ? pkg["OutOfDate"].get<unsigned long long>() : 0ULL;
+        sr.outofdate_ts = timestamp(pkg, "OutOfDate");
+        sr.last_modified = timestamp(pkg, "LastModified");
         sr.relevance_score = br.score;
         sr.provides = provided_names(pkg);
         results.push_back(sr);
@@ -733,7 +747,7 @@ std::vector<SearchResult> search(const std::string& query, unsigned int limit, S
 
     // Sort based on requested order
     switch (order) {
-        case SortOrder::Votes:
+        case SortOrder::Relevance:
             std::sort(results.begin(), results.end(),
                       [&](const SearchResult& a, const SearchResult& b) {
                           if ((a.name == exact_name) != (b.name == exact_name)) return a.name == exact_name;
@@ -743,32 +757,36 @@ std::vector<SearchResult> search(const std::string& query, unsigned int limit, S
                           return a.name < b.name;
                       });
             break;
+        case SortOrder::Votes:
+            std::sort(results.begin(), results.end(), [&](const SearchResult& a, const SearchResult& b) {
+                if ((a.name == exact_name) != (b.name == exact_name)) return a.name == exact_name;
+                if (a.numvotes != b.numvotes) return a.numvotes > b.numvotes;
+                if (a.relevance_score != b.relevance_score) return a.relevance_score > b.relevance_score;
+                return a.name < b.name;
+            });
+            break;
         case SortOrder::Updated:
             std::sort(results.begin(), results.end(),
                       [&](const SearchResult& a, const SearchResult& b) {
                           if ((a.name == exact_name) != (b.name == exact_name)) return a.name == exact_name;
-                          if (a.relevance_score != b.relevance_score)
-                              return a.relevance_score > b.relevance_score;
-                          if (a.outofdate_ts == 0 && b.outofdate_ts == 0) return a.name < b.name;
-                          if (a.outofdate_ts == 0) return false;
-                          if (b.outofdate_ts == 0) return true;
-                          return a.outofdate_ts > b.outofdate_ts;
+                          if (a.last_modified != b.last_modified) return a.last_modified > b.last_modified;
+                          if (a.relevance_score != b.relevance_score) return a.relevance_score > b.relevance_score;
+                          return a.name < b.name;
                       });
             break;
         case SortOrder::Popular:
             std::sort(results.begin(), results.end(),
                       [&](const SearchResult& a, const SearchResult& b) {
                           if ((a.name == exact_name) != (b.name == exact_name)) return a.name == exact_name;
-                          if (a.relevance_score != b.relevance_score)
-                              return a.relevance_score > b.relevance_score;
-                          if (a.popularity != b.popularity)
-                              return a.popularity > b.popularity;
+                          if (a.popularity != b.popularity) return a.popularity > b.popularity;
+                          if (a.relevance_score != b.relevance_score) return a.relevance_score > b.relevance_score;
                           if (a.numvotes != b.numvotes) return a.numvotes > b.numvotes;
                           return a.name < b.name;
                       });
             break;
     }
 
+    if (results.size() > limit) results.resize(limit);
     return results;
 }
 
@@ -785,6 +803,7 @@ bool is_fresh() {
 
 void apply_info(const aur_rpc::InfoResult& result) {
     if (result.checked.empty()) return;
+    g_rank_index.reset();
     const auto now = now_unix();
     for (const auto& name : result.checked) {
         g_aur_data.erase(name);
@@ -792,12 +811,19 @@ void apply_info(const aur_rpc::InfoResult& result) {
     }
     for (const auto& package : result.packages)
         g_aur_data[package.at("Name").get<std::string>()] = package;
-    save_to_disk();
-    g_loaded_from_disk = true;
+    try {
+        save_to_disk();
+        g_loaded_from_disk = true;
+    } catch (const std::exception& e) {
+        // The remote answer is still usable for this process. Persistence is
+        // an optimization; a later process can retry checks absent from disk.
+        std::cerr << "warning: cannot save AUR info metadata: " << e.what() << '\n';
+    }
 }
 
 void merge_results(const nlohmann::json& results) {
     if (!results.is_array()) return;
+    g_rank_index.reset();
     for (const auto& pkg : results) {
         const auto name = pkg.value("Name", std::string{});
         if (!name.empty()) g_aur_data[name] = pkg;
@@ -807,6 +833,7 @@ void merge_results(const nlohmann::json& results) {
 }
 
 void note_checked(const std::vector<std::string>& names) {
+    if (!names.empty()) g_rank_index.reset(); // new negative answers exclude catalog names
     const long long now = now_unix();
     for (const auto& name : names) g_checked[name] = now;
     save_to_disk();
@@ -815,8 +842,7 @@ void note_checked(const std::vector<std::string>& names) {
 bool checked_recently(const std::string& name) {
     auto it = g_checked.find(name);
     if (it == g_checked.end()) return false;
-    const auto age = std::chrono::seconds(now_unix() - it->second);
-    return age >= std::chrono::seconds(0) && age < kCheckTtl;
+    return timestamp_is_recent(it->second, now_unix(), kCheckTtl);
 }
 
 OutOfDateInfo check_ootd(const std::string& pkgname, const std::string& local_version) {
@@ -828,19 +854,13 @@ OutOfDateInfo check_ootd(const std::string& pkgname, const std::string& local_ve
     if (it == g_aur_data.end()) return info;  // Not in AUR
 
     const auto& pkg = it->second;
-    std::string aur_version = pkg.value("Version", "");
-    info.aur_version = aur_version;
-    info.outofdate_ts = pkg.value("OutOfDate", 0ULL);
-
-    // Extract just the version part (without -rel)
-    auto dash_pos = aur_version.find('-');
-    if (dash_pos != std::string::npos) {
-        aur_version = aur_version.substr(0, dash_pos);
-    }
-
-    // Compare versions (Arch Linux style)
-    int cmp = ver_cmp(local_version, aur_version);
-    info.is_out_of_date = (cmp < 0);  // local < aur means out of date
+    info.outofdate_ts = timestamp(pkg, "OutOfDate");
+    const auto version = pkg.find("Version");
+    if (version == pkg.end() || !version->is_string()) return info;
+    info.aur_version = version->get<std::string>();
+    // An unhydrated catalog name is not evidence of an available version.
+    if (info.aur_version.empty()) return info;
+    info.is_out_of_date = alpm::vercmp(local_version, info.aur_version) < 0;
 
     return info;
 }
@@ -873,10 +893,15 @@ static unsigned int age_in_days(const path& p) {
 static std::uint64_t dir_size(const path& p) {
     std::uint64_t total = 0;
     std::error_code ec;
-    for (const auto& entry : recursive_directory_iterator(p, directory_options::skip_permission_denied, ec)) {
-        if (entry.is_regular_file()) {
-            total += entry.file_size(ec);
+    recursive_directory_iterator it(p, directory_options::skip_permission_denied, ec), end;
+    while (!ec && it != end) {
+        const auto& entry = *it;
+        if (is_regular_file(entry.symlink_status(ec)) && !ec) {
+            const auto size = entry.file_size(ec);
+            if (!ec) total += size;
         }
+        ec.clear();
+        it.increment(ec);
     }
     return total;
 }
@@ -885,45 +910,30 @@ static std::uint64_t dir_size(const path& p) {
 
 CleanupStats cleanup_sources_and_logs(unsigned int max_age_days) {
     CleanupStats stats{};
-    
     const path cache_base = get_cache_path().parent_path();
-    
-    // Clean AUR source directories
-    const path aur_dir = cache_base / "aur";
-    if (exists(aur_dir)) {
-        for (const auto& entry : std::filesystem::directory_iterator(aur_dir)) {
-            if (!entry.is_directory()) continue;
-            
-            unsigned int age = age_in_days(entry.path());
-            if (age > max_age_days) {
-                stats.bytes_freed += dir_size(entry.path());
-                std::error_code ec;
-                std::filesystem::remove_all(entry.path(), ec);
-                if (!ec) {
-                    stats.sources_removed++;
+    const auto clean = [&](const path& directory, std::uint64_t& removed) {
+        std::error_code ec;
+        // Never traverse a replacement symlink to a directory outside this
+        // cache, or treat a link's target contents as bytes being reclaimed.
+        if (!is_directory(symlink_status(directory, ec)) || ec) return;
+        directory_iterator it(directory, directory_options::skip_permission_denied, ec), end;
+        while (!ec && it != end) {
+            const auto& entry = *it;
+            if (is_directory(entry.symlink_status(ec)) && !ec &&
+                age_in_days(entry.path()) > max_age_days) {
+                const auto bytes = dir_size(entry.path());
+                const auto count = remove_all(entry.path(), ec);
+                if (!ec && count != 0) {
+                    ++removed;
+                    stats.bytes_freed += bytes;
                 }
             }
+            ec.clear();
+            it.increment(ec);
         }
-    }
-    
-    // Clean build log directories
-    const path logs_dir = cache_base / "logs";
-    if (exists(logs_dir)) {
-        for (const auto& entry : std::filesystem::directory_iterator(logs_dir)) {
-            if (!entry.is_directory()) continue;
-            
-            unsigned int age = age_in_days(entry.path());
-            if (age > max_age_days) {
-                stats.bytes_freed += dir_size(entry.path());
-                std::error_code ec;
-                std::filesystem::remove_all(entry.path(), ec);
-                if (!ec) {
-                    stats.logs_removed++;
-                }
-            }
-        }
-    }
-    
+    };
+    clean(cache_base / "aur", stats.sources_removed);
+    clean(cache_base / "logs", stats.logs_removed);
     return stats;
 }
 

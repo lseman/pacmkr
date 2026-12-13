@@ -207,9 +207,13 @@ When combined with a sync upgrade, also rebuild installed foreign packages
 whose AUR version is newer.
 .TP
 .BR \-\-devel ", " \-\-nodevel
-Include or exclude
-.RB \-git ", " \-svn ", " \-hg
-and similar development packages from upgrade consideration.
+Enable or disable upstream Git revision checks for installed foreign packages
+named \-git or carrying tracked Git source receipts.
+Checks share split-package metadata and query each URL/ref once, with at most
+eight active Git processes. Each process group has a 20-second deadline and
+one-second termination escalation. SIGINT/SIGTERM during Git checks stops queued
+work and terminates active groups before returning the interruption status.
+Failed checks never advance installed revision tracking.
 .TP
 .BR \-G ", " \-\-getpkgbuild
 Clone a package's PKGBUILD and supporting files without building, into the
@@ -227,7 +231,12 @@ days (default 30).
 .TP
 .BI \-\-sortby " KEY"
 Ordering for search results:
-.BR votes ", " popular ", or " updated .
+.BR relevance " (default), " votes ", " popular ", or " updated .
+Exact package names retain first priority in every mode. Explicit metric sorts
+consider all available matches before limiting the output; this can require
+additional AUR metadata requests. Updated uses the AUR recipe's LastModified
+time, not its out-of-date flag. Repository packages have zero for AUR-only votes,
+popularity and modification-time fields. Unknown keys are rejected.
 .TP
 .B \-\-pgpfetch
 Automatically retrieve missing PKGBUILD PGP keys from a keyserver.

@@ -214,6 +214,12 @@ void test_build_directory_parsing() {
     const auto chroot = parse({"pacmkr", "--build", "--chroot", "clean root", "--chroot-package", "dependency.pkg.tar.zst"});
     assert(chroot.chroot.is_absolute() && chroot.chroot.filename() == "clean root");
     assert(chroot.chroot_packages.size() == 1 && std::filesystem::path(chroot.chroot_packages[0]).is_absolute());
+    const auto chroot_navigation = std::filesystem::absolute("directory-link/../clean-root");
+    const auto dependency_navigation = std::filesystem::absolute("directory-link/../dependency.pkg.tar.zst");
+    const auto navigated = parse({"pacmkr", "--build", "--chroot", chroot_navigation.string(),
+        "--chroot-package", dependency_navigation.string()});
+    assert(navigated.chroot == chroot_navigation);
+    assert(navigated.chroot_packages == std::vector<std::string>{dependency_navigation.string()});
     for (const auto& arguments : {std::vector<std::string>{"pacmkr", "--chroot", ""},
              {"pacmkr", "--chroot-package", "dependency.pkg.tar"},
              {"pacmkr", "--build", "--chroot", "root", "--noextract"}}) {
@@ -224,6 +230,9 @@ void test_build_directory_parsing() {
     const auto checkpoint = parse({"pacmkr", "--build", "--checkpoint", "progress.json"});
     assert(checkpoint.checkpoint.is_absolute() && checkpoint.checkpoint.filename() == "progress.json");
     assert(parse({"pacmkr", "--resume=progress.json"}).resume == checkpoint.checkpoint);
+    const auto navigation = std::filesystem::absolute("checkpoint-link/../progress.json");
+    assert(parse({"pacmkr", "--build", "--checkpoint", navigation.string()}).checkpoint == navigation);
+    assert(parse({"pacmkr", "--resume", navigation.string()}).resume == navigation);
     for (const auto& arguments : {std::vector<std::string>{"pacmkr", "--checkpoint", ""},
              {"pacmkr", "--resume", ""}, {"pacmkr", "--checkpoint", "a", "--resume", "a"},
              {"pacmkr", "-Q", "--checkpoint", "a"}, {"pacmkr", "-Ss", "--checkpoint", "a", "terminal"},
@@ -266,6 +275,17 @@ void test_build_directory_parsing() {
 } // namespace
 
 int main() {
+    using Sort = pacmkr::cli::Cli::SortBy;
+    assert(parse({"pacmkr", "-Ss", "editor"}).sort_by == Sort::Relevance);
+    for (const auto& [name, order] : std::vector<std::pair<std::string, Sort>>{
+            {"votes", Sort::Votes}, {"popular", Sort::Popular}, {"updated", Sort::Updated},
+            {"date", Sort::Updated}, {"relevance", Sort::Relevance}, {"POPULAR", Sort::Popular}})
+        assert(parse({"pacmkr", "-Ss", "--sortby", name, "editor"}).sort_by == order);
+    bool invalid_sort = false;
+    try { (void)parse({"pacmkr", "-Ss", "--sortby", "typo", "editor"}); }
+    catch (const std::exception&) { invalid_sort = true; }
+    assert(invalid_sort);
+
     std::cout << "Running cli tests...\n";
 
     test_sync_upgrade_detection();

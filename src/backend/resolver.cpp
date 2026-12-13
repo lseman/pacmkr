@@ -21,6 +21,13 @@ dependency::Expression parse(const std::string& text) {
     return value;
 }
 
+dependency::Expression parse_provision(const std::string& text, const std::string& package) {
+    auto value = parse(text);
+    if (value->mod != ALPM_DEP_MOD_ANY && value->mod != ALPM_DEP_MOD_EQ)
+        throw dependency_error("invalid provides expression '" + text + "' in " + package);
+    return value;
+}
+
 bool version_matches(const std::string& version, const alpm_depend_t& requirement) {
     if (requirement.mod == ALPM_DEP_MOD_ANY) return true;
     if (version.empty()) return false;
@@ -53,6 +60,7 @@ struct Resolver {
     bool make, check, optional;
     const ProviderPolicy& policy;
     std::map<std::string, Package> metadata;
+    std::map<std::string, std::set<std::string>> capability_packages;
     std::set<std::string> queried;
     std::map<std::string, std::vector<std::string>> candidates;
     std::set<std::string> planned;
@@ -68,7 +76,16 @@ struct Resolver {
         std::sort(unknown.begin(), unknown.end());
         unknown.erase(std::unique(unknown.begin(), unknown.end()), unknown.end());
         try {
-            for (auto& info : aur::fetch_batch(unknown)) metadata[info.name] = std::move(info);
+            for (auto& info : aur::fetch_batch(unknown)) {
+                // Validate once on hydration rather than relying on incidental
+                // scans of this package as another root's provider candidate.
+                std::set<std::string> capabilities{info.name};
+                for (const auto& provision : info.provides)
+                    capabilities.insert(parse_provision(provision, info.name)->name);
+                const auto name = info.name;
+                metadata[name] = std::move(info);
+                for (const auto& capability : capabilities) capability_packages[capability].insert(name);
+            }
         } catch (const source_error& e) {
             throw dependency_error("cannot create a complete dependency plan: " + std::string(e.what()));
         }
@@ -129,7 +146,12 @@ struct Resolver {
     DepGraph run(const std::vector<std::string>& roots) {
         Bindings bindings, choices = policy.choices;
         std::set<std::string> root_names;
-        for (const auto& root : roots) root_names.insert(parse_dep_spec(root));
+        std::map<std::string, std::string> root_expressions;
+        for (const auto& root : roots) {
+            auto name = parse_dep_spec(root);
+            root_names.insert(name);
+            root_expressions.emplace(root, std::move(name));
+        }
         std::set<Bindings> visited;
         for (;;) {
             planned = root_names;
@@ -138,17 +160,24 @@ struct Resolver {
                 if (!package.empty()) planned.insert(package);
             }
             const auto [requirements, reached] = collect(roots, bindings);
+            std::set<std::string> requested_providers;
+            for (const auto& [root, name] : root_expressions) {
+                if (choices.contains(root)) requested_providers.insert(choices.at(root));
+                else if (choices.contains(name)) requested_providers.insert(choices.at(name));
+                else if (bindings.contains(root) && !bindings.at(root).empty()) requested_providers.insert(bindings.at(root));
+                else requested_providers.insert(name);
+            }
             const auto root_providers = [&](const std::set<std::string>& expressions) {
-                std::set<std::string> names;
-                for (const auto& root : roots) {
-                    const auto name = parse_dep_spec(root);
-                    if (choices.contains(root)) names.insert(choices.at(root));
-                    else if (choices.contains(name)) names.insert(choices.at(name));
-                    else if (bindings.contains(root) && !bindings.at(root).empty()) names.insert(bindings.at(root));
-                    else names.insert(name);
-                }
                 std::vector<Package> valid;
-                for (const auto& name : names) {
+                const std::set<std::string>* capable = nullptr;
+                if (!expressions.empty()) {
+                    const auto found = capability_packages.find(parse_dep_spec(*expressions.begin()));
+                    if (found == capability_packages.end()) return valid;
+                    capable = &found->second;
+                }
+                const auto& scan = capable && capable->size() < requested_providers.size() ? *capable : requested_providers;
+                for (const auto& name : scan) {
+                    if (!requested_providers.contains(name) || (capable && !capable->contains(name))) continue;
                     const auto package = metadata.find(name);
                     if (package != metadata.end() && matches_all(package->second, expressions)) valid.push_back(package->second);
                 }
@@ -207,14 +236,15 @@ struct Resolver {
                     for (const auto& expression : expressions) next[expression] = selected->second;
                     return true;
                 }
-                auto valid = root_providers(expressions);
                 // A literal root must resolve to its own package when available.
                 // Other constraints on the same virtual name may use a
                 // differently named provider instead of forcing another version.
-                const bool fixed_root = std::any_of(roots.begin(), roots.end(), [&](const auto& root) {
-                    return expressions.contains(root) && parse_dep_spec(root) == name &&
-                        !choices.contains(root) && !choices.contains(name) && metadata.contains(name);
-                });
+                const bool fixed_root = !choices.contains(name) && metadata.contains(name) &&
+                    std::any_of(expressions.begin(), expressions.end(), [&](const auto& expression) {
+                        const auto root = root_expressions.find(expression);
+                        return root != root_expressions.end() && root->second == name && !choices.contains(expression);
+                    });
+                auto valid = fixed_root ? std::vector<Package>{} : root_providers(expressions);
                 if (fixed_root || valid.empty()) {
                     if (!fixed_root && !root_names.contains(name) && external(expressions)) {
                         for (const auto& expression : expressions) next[expression] = "";
@@ -318,30 +348,41 @@ struct Resolver {
                 graph.nodes[name] = std::move(node);
             }
             for (const auto& [name, node] : graph.nodes)
-                for (const auto& conflict : node.info.conflicts)
-                    for (const auto& [other, candidate] : graph.nodes)
-                        if (other != name && satisfies(candidate.info, conflict))
+                for (const auto& conflict : node.info.conflicts) {
+                    const auto capable = capability_packages.find(parse_dep_spec(conflict));
+                    if (capable == capability_packages.end()) continue;
+                    for (const auto& other : capable->second) {
+                        const auto candidate = graph.nodes.find(other);
+                        if (other != name && candidate != graph.nodes.end() && satisfies(candidate->second.info, conflict))
                             throw dependency_error("selected packages '" + name + "' and '" + other +
                                                    "' conflict (" + conflict + "); choose compatible providers");
+                    }
+                }
             std::map<std::string, std::vector<std::string>> edges;
             std::map<std::string, std::string> groups;
+            std::map<std::string, std::vector<std::string>> group_members;
+            std::set<std::string> satisfied_names;
             for (const auto& [name, node] : graph.nodes) {
                 edges[name] = node.aur_deps;
                 groups[name] = node.info.pkgname.empty() ? name : node.info.pkgname;
+                group_members[groups.at(name)].push_back(name);
                 for (const auto& dependency : node.non_aur_deps)
-                    if (std::none_of(graph.satisfied_deps.begin(), graph.satisfied_deps.end(),
-                        [&](const auto& value) { return value.name == dependency.name; }))
+                    if (satisfied_names.insert(dependency.name).second)
                         graph.satisfied_deps.push_back(dependency);
             }
             const auto schedule = dep_graph::schedule_grouped(edges, groups);
+            graph.build_order.reserve(graph.nodes.size());
+            graph.parallel_groups.reserve(schedule.stages.size());
             for (const auto& stage : schedule.stages) {
                 BuildGroup group{{}, stage.level};
-                for (const auto& base : stage.packages)
-                    for (const auto& [name, package_base] : groups)
-                        if (package_base == base) {
-                            graph.build_order.push_back(name);
-                            group.packages.push_back(name);
-                        }
+                std::size_t count = 0;
+                for (const auto& base : stage.packages) count += group_members.at(base).size();
+                group.packages.reserve(count);
+                for (const auto& base : stage.packages) {
+                    const auto& members = group_members.at(base);
+                    graph.build_order.insert(graph.build_order.end(), members.begin(), members.end());
+                    group.packages.insert(group.packages.end(), members.begin(), members.end());
+                }
                 graph.parallel_groups.push_back(std::move(group));
             }
             return graph;
@@ -356,9 +397,7 @@ bool satisfies(const Package& package, const std::string& requirement) {
     const auto dependency = parse(requirement);
     if (package.name == dependency->name && version_matches(package.version, *dependency)) return true;
     for (const auto& entry : package.provides) {
-        const auto provision = parse(entry);
-        if (provision->mod != ALPM_DEP_MOD_ANY && provision->mod != ALPM_DEP_MOD_EQ)
-            throw dependency_error("invalid provides expression '" + entry + "' in " + package.name);
+        const auto provision = parse_provision(entry, package.name);
         if (std::string(provision->name) != dependency->name) continue;
         if (dependency->mod == ALPM_DEP_MOD_ANY) return true;
         if (provision->version && version_matches(provision->version, *dependency)) return true;
@@ -371,6 +410,6 @@ DepGraph resolve(const std::vector<std::string>& roots, bool make, bool check, b
     for (const auto& [name, package] : policy.choices)
         if (!parse(name) || parse_dep_spec(package) != package)
             throw dependency_error("provider choices require a dependency expression and an unversioned package name");
-    return Resolver{make, check, optional, policy, {}, {}, {}, {}, {}, {}}.run(roots);
+    return Resolver{make, check, optional, policy, {}, {}, {}, {}, {}, {}, {}}.run(roots);
 }
 }

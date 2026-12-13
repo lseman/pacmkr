@@ -1,13 +1,12 @@
 #include "pacmkr/core/bm25_search.h"
+#include "pacmkr/core/atomic_file.h"
+#include "pacmkr/core/file_io.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <unordered_map>
-#include <fstream>
 #include <limits>
-#include <chrono>
-#include <unistd.h>
 
 namespace pacmkr::bm25 {
 
@@ -105,12 +104,18 @@ std::string lowercase(std::string_view text) {
     return result;
 }
 
+struct EditRows {
+    std::vector<std::size_t> previous, current;
+};
+
 // A narrow edit-distance band bounds typo work to O(word length * budget).
-bool within_edits(std::string_view a, std::string_view b, std::size_t budget) {
+bool within_edits(std::string_view a, std::string_view b, std::size_t budget, EditRows& rows) {
     if (a.size() > b.size() + budget || b.size() > a.size() + budget) return false;
     const auto unreachable = budget + 1;
-    std::vector<std::size_t> previous(b.size() + 1, unreachable);
-    std::vector<std::size_t> current(b.size() + 1, unreachable);
+    auto& previous = rows.previous;
+    auto& current = rows.current;
+    previous.assign(b.size() + 1, unreachable);
+    current.assign(b.size() + 1, unreachable);
     for (std::size_t j = 0; j <= std::min(b.size(), budget); ++j) previous[j] = j;
     for (std::size_t i = 1; i <= a.size(); ++i) {
         const auto begin = i > budget ? i - budget : 1;
@@ -130,13 +135,13 @@ bool within_edits(std::string_view a, std::string_view b, std::size_t budget) {
     return previous[b.size()] <= budget;
 }
 
-double match_quality(std::string_view query, std::string_view term) {
+double match_quality(std::string_view query, std::string_view term, EditRows& rows) {
     if (query == term) return 1.0;
     if (term.starts_with(query)) return 0.8;
     if (query.size() >= 3 && term.find(query) != std::string_view::npos) return 0.6;
     if (query.size() < 4) return 0.0;
     const std::size_t budget = query.size() >= 8 ? 2 : 1;
-    return within_edits(query, term, budget) ? 0.4 : 0.0;
+    return within_edits(query, term, budget, rows) ? 0.4 : 0.0;
 }
 
 double field_weight(unsigned int frequency, double length, double average) {
@@ -279,6 +284,7 @@ std::vector<RankedResult> Index::search(std::string_view query, unsigned int lim
     const auto count = data_->documents.size();
     std::vector<double> scores(count), names(count), descriptions(count);
     std::vector<std::size_t> matched(count);
+    EditRows edit_rows; // Query-owned scratch; immutable indexes remain safe to share.
     for (const auto query_term : terms) {
         std::ranges::fill(names, 0.0);
         std::ranges::fill(descriptions, 0.0);
@@ -287,7 +293,7 @@ std::vector<RankedResult> Index::search(std::string_view query, unsigned int lim
         const auto frequency = static_cast<double>(std::max<std::size_t>(1, df));
         const auto idf = std::log1p((static_cast<double>(count) - frequency + 0.5) / (frequency + 0.5));
         for (const auto& term : data_->terms) {
-            const auto quality = match_quality(query_term, data_->text(term));
+            const auto quality = match_quality(query_term, data_->text(term), edit_rows);
             if (quality == 0.0) continue;
             for (auto p = term.posting_begin; p < term.posting_end; ++p) {
                 const auto& posting = data_->postings[p];
@@ -360,21 +366,8 @@ bool Index::save(const std::filesystem::path& path, std::uint64_t signature) con
     }
     append_integer(bytes, checksum(bytes), 8);
     if (bytes.size() > 128 * 1024 * 1024) return false;
-    std::error_code ec;
-    if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) return false;
-    auto temporary = path;
-    temporary += ".tmp-" + std::to_string(getpid()) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    {
-        std::ofstream out(temporary, std::ios::binary);
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        out.flush();
-        if (!out) { std::filesystem::remove(temporary, ec); return false; }
-    }
-    std::filesystem::rename(temporary, path, ec);
-    if (!ec) return true;
-    std::filesystem::remove(temporary, ec);
-    return false;
+    try { atomic_file::write_private(path, bytes); return true; }
+    catch (const std::exception&) { return false; }
 }
 
 std::optional<Index> Index::load(const std::filesystem::path& path, std::uint64_t signature) {
@@ -384,12 +377,9 @@ std::optional<Index> Index::load(const std::filesystem::path& path, std::uint64_
 }
 
 std::optional<std::pair<Index, std::uint64_t>> Index::load_any(const std::filesystem::path& path) {
-    std::error_code ec;
-    const auto bytes = std::filesystem::file_size(path, ec);
-    if (ec || bytes < kMagic.size() + 24 || bytes > 128 * 1024 * 1024) return std::nullopt;
-    std::ifstream input(path, std::ios::binary);
-    std::string contents(static_cast<std::size_t>(bytes), '\0');
-    if (!input.read(contents.data(), static_cast<std::streamsize>(contents.size()))) return std::nullopt;
+    auto snapshot = file_io::read_regular_file(path, 128 * 1024 * 1024);
+    if (!snapshot || snapshot->size() < kMagic.size() + 24) return std::nullopt;
+    const auto& contents = *snapshot;
     if (!contents.starts_with(kMagic)) return std::nullopt;
     Reader trailer{std::string_view(contents).substr(contents.size() - 8)};
     std::uint64_t digest{};
@@ -400,7 +390,31 @@ std::optional<std::pair<Index, std::uint64_t>> Index::load_any(const std::filesy
     if (!reader.integer(stored, 8) || !reader.integer(documents, 4) ||
         !reader.integer(terms, 4) || documents > reader.bytes.size() / 12 || terms > reader.bytes.size() / 8)
         return std::nullopt;
+    // Count variable storage before decoding. Geometric vector/string growth
+    // otherwise retains spare capacity and briefly holds two posting arrays.
+    // Every skip is bounded by remaining serialized bytes, not trusted counts.
+    auto layout = reader;
+    std::size_t label_bytes = 0, term_bytes = 0, posting_count = 0;
+    for (std::size_t i = 0; i < documents; ++i) {
+        std::string_view label;
+        std::uint64_t lengths{};
+        if (!layout.view(label) || !layout.integer(lengths, 8)) return std::nullopt;
+        label_bytes += label.size();
+    }
+    for (std::size_t i = 0; i < terms; ++i) {
+        std::string_view term;
+        std::uint64_t count{};
+        if (!layout.view(term) || !layout.integer(count, 4) || count > documents ||
+            count > layout.bytes.size() / 12) return std::nullopt;
+        term_bytes += term.size();
+        posting_count += static_cast<std::size_t>(count);
+        layout.bytes.remove_prefix(static_cast<std::size_t>(count) * 12);
+    }
+    if (!layout.bytes.empty()) return std::nullopt;
     auto data = std::make_shared<Data>();
+    data->labels.reserve(label_bytes);
+    data->term_text.reserve(term_bytes);
+    data->postings.reserve(posting_count);
     data->documents.reserve(static_cast<std::size_t>(documents));
     for (std::size_t i = 0; i < documents; ++i) {
         Data::Document doc;
